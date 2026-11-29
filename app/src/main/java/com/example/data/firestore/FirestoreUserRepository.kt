@@ -11,10 +11,12 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
@@ -264,6 +266,46 @@ class FirestoreUserRepository(
     }
   }
 
+  override fun observeDiscoverableProfiles(currentUserId: String): Flow<List<PublicProfile>> {
+    val activeUid = auth.currentUser?.uid
+    if (currentUserId.isBlank() || activeUid == null || activeUid != currentUserId) {
+      return flowOf(emptyList())
+    }
+    return db
+      .collection(PUBLIC_PROFILES_COLLECTION)
+      .whereEqualTo("discoverableByName", true)
+      .limit(DISCOVERABLE_USERS_LIMIT)
+      .snapshots()
+      .map { snapshot ->
+        snapshot.documents
+          .mapNotNull { doc ->
+            val raw =
+              doc.toObject(
+                PublicProfile::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+              ) ?: return@mapNotNull null
+            val resolvedUid = raw.uid.ifBlank { doc.id }
+            if (resolvedUid.isBlank() || resolvedUid == currentUserId || !raw.discoverableByName) {
+              null
+            } else if (raw.uid.isBlank()) {
+              raw.copy(uid = resolvedUid)
+            } else {
+              raw
+            }
+          }
+          .sortedBy { it.nameLower.ifBlank { it.name.lowercase() } }
+      }
+      .catch { error ->
+        val firestoreError =
+          generateSequence(error) { it.cause }.firstOrNull { it is FirebaseFirestoreException }
+        if (firestoreError == null && error is CancellationException) throw error
+        if (auth.currentUser != null) {
+          handleFirestoreError(error, OperationType.LIST, PUBLIC_PROFILES_COLLECTION, auth)
+        }
+        throw error
+      }
+  }
+
   override suspend fun searchDiscoverableProfiles(
     currentUserId: String,
     nameQuery: String,
@@ -276,19 +318,35 @@ class FirestoreUserRepository(
       val snapshot =
         db.collection(PUBLIC_PROFILES_COLLECTION)
           .whereEqualTo("discoverableByName", true)
-          .limit(50)
+          .limit(DISCOVERABLE_USERS_LIMIT)
           .get()
           .await()
 
       val results =
-        snapshot
-          .toObjects(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-          .filter { profile ->
-            profile.uid.isNotBlank() &&
-              profile.uid != currentUserId &&
-              (trimmed.isEmpty() || profile.name.lowercase().contains(trimmed))
+        snapshot.documents
+          .mapNotNull { doc ->
+            val raw =
+              doc.toObject(
+                PublicProfile::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+              ) ?: return@mapNotNull null
+            val resolvedUid = raw.uid.ifBlank { doc.id }
+            if (resolvedUid.isBlank() || resolvedUid == currentUserId || !raw.discoverableByName) {
+              null
+            } else if (raw.uid.isBlank()) {
+              raw.copy(uid = resolvedUid)
+            } else {
+              raw
+            }
           }
-          .sortedBy { it.name.lowercase() }
+          .filter { profile ->
+            trimmed.isEmpty() ||
+              profile.name.lowercase().contains(trimmed) ||
+              profile.nameLower.lowercase().contains(trimmed) ||
+              profile.about.lowercase().contains(trimmed) ||
+              profile.uid.lowercase().startsWith(trimmed)
+          }
+          .sortedBy { it.nameLower.ifBlank { it.name.lowercase() } }
       Result.success(results)
     } catch (e: CancellationException) {
       throw e
@@ -529,5 +587,6 @@ class FirestoreUserRepository(
     const val USERS_COLLECTION = "users"
     const val PUBLIC_PROFILES_COLLECTION = "public_profiles"
     const val CHATS_COLLECTION = "chats"
+    const val DISCOVERABLE_USERS_LIMIT = 200L
   }
 }

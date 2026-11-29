@@ -16,6 +16,8 @@ interface UserRepository {
 
   suspend fun getPublicProfile(uid: String): Result<PublicProfile?>
 
+  fun observeDiscoverableProfiles(currentUserId: String): Flow<List<PublicProfile>>
+
   suspend fun searchDiscoverableProfiles(
     currentUserId: String,
     nameQuery: String,

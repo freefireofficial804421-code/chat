@@ -45,13 +45,16 @@ import com.example.ui.screens.contacts.ContactsScreen
 import com.example.ui.screens.contacts.ContactsViewModel
 import com.example.ui.screens.profile.ProfileScreen
 import com.example.ui.screens.profile.ProfileViewModel
+import com.example.domain.util.ChatIdGenerator
 import com.example.ui.theme.WOWOChatTheme
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.PhoneAuthCredential
 import com.google.firebase.auth.PhoneAuthProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -682,6 +685,150 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     assertEquals(1, fakeRepo.stopLiveLocationCalls)
   }
+
+  @Test
+  fun contactsScreen_liveSearchableFirestoreUsersAndStartsNewChat() {
+    val initialProfiles =
+      listOf(
+        PublicProfile(
+          uid = "u1",
+          name = "Alice Self",
+          nameLower = "alice self",
+          discoverableByName = true,
+        ),
+        PublicProfile(
+          uid = "u_ananya",
+          name = "Ananya Verma",
+          nameLower = "ananya verma",
+          about = "Product Designer",
+          discoverableByName = true,
+        ),
+        PublicProfile(
+          uid = "u_hidden",
+          name = "Secret User",
+          nameLower = "secret user",
+          discoverableByName = false,
+        ),
+      )
+    val fakeUserRepo = FakeUserRepository(discoverableProfiles = initialProfiles)
+    val existingChat =
+      ChatSummary(
+        chatId = ChatIdGenerator.generate("u1", "u_ananya"),
+        participants = listOf("u1", "u_ananya"),
+        participantNames = mapOf("u1" to "Alice", "u_ananya" to "Ananya Verma"),
+      )
+    val vm =
+      ContactsViewModel(
+        userRepository = fakeUserRepo,
+        directoryService = FakeDirectoryService(),
+        contactsReader = null,
+        currentUserId = "u1",
+        chatRepository = FakeChatRepository(chats = listOf(existingChat)),
+      )
+
+    var selectedChatId = ""
+    var selectedOtherUid = ""
+
+    composeTestRule.setContent {
+      WOWOChatTheme {
+        ContactsScreen(
+          viewModel = vm,
+          onNavigateBack = {},
+          onSelectContact = { chatId, otherUid ->
+            selectedChatId = chatId
+            selectedOtherUid = otherUid
+          },
+        )
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText("Alice Self").assertDoesNotExist()
+    composeTestRule.onNodeWithText("Secret User").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("contacts_lazy_column").performScrollToNode(hasTestTag("contact_item_u_ananya"))
+    composeTestRule.onNodeWithText("Ananya Verma").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Open Chat", useUnmergedTree = true).assertIsDisplayed()
+
+    // Real-time Firestore update adds a new discoverable user
+    fakeUserRepo.setDiscoverableProfiles(
+      initialProfiles +
+        PublicProfile(
+          uid = "u_karan",
+          name = "Karan Mehta",
+          nameLower = "karan mehta",
+          about = "Building Android apps",
+          discoverableByName = true,
+        )
+    )
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("contacts_lazy_column").performScrollToNode(hasTestTag("contact_item_u_karan"))
+    composeTestRule.onNodeWithText("Karan Mehta").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Start Chat", useUnmergedTree = true).assertIsDisplayed()
+
+    // Filter live by name
+    composeTestRule.onNodeWithTag("contacts_search_input").performTextInput("karan")
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText("Karan Mehta").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Ananya Verma").assertDoesNotExist()
+
+    // Tapping user opens/starts 1-to-1 chat with deterministic chatId
+    composeTestRule.onNodeWithTag("contact_item_u_karan").performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(ChatIdGenerator.generate("u1", "u_karan"), selectedChatId)
+    assertEquals("u_karan", selectedOtherUid)
+
+    // Non-matching search shows empty state with Clear Search recovery
+    composeTestRule.onNodeWithTag("contacts_search_input").performTextInput("nomatchxyz")
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("contacts_lazy_column").performScrollToNode(hasText("Clear Search"))
+    composeTestRule.onNodeWithText("Clear Search").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("contacts_lazy_column").performScrollToNode(hasTestTag("contact_item_u_ananya"))
+    composeTestRule.onNodeWithText("Ananya Verma").assertIsDisplayed()
+  }
+
+  @Test
+  fun contactsScreen_directoryErrorShowsRetryAndRecovers() {
+    val fakeUserRepo =
+      FakeUserRepository(
+        discoverableProfiles =
+          listOf(
+            PublicProfile(
+              uid = "u_neha",
+              name = "Neha Kapoor",
+              nameLower = "neha kapoor",
+              discoverableByName = true,
+            )
+          ),
+        failDirectoryInitially = true,
+      )
+    val vm =
+      ContactsViewModel(
+        userRepository = fakeUserRepo,
+        directoryService = FakeDirectoryService(),
+        contactsReader = null,
+        currentUserId = "u1",
+      )
+
+    composeTestRule.setContent {
+      WOWOChatTheme {
+        ContactsScreen(
+          viewModel = vm,
+          onNavigateBack = {},
+          onSelectContact = { _, _ -> },
+        )
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("contacts_lazy_column").performScrollToNode(hasTestTag("contacts_directory_error"))
+    composeTestRule.onNodeWithTag("contacts_directory_error").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("contacts_retry_button").performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("contacts_lazy_column").performScrollToNode(hasTestTag("contact_item_u_neha"))
+    composeTestRule.onNodeWithText("Neha Kapoor").assertIsDisplayed()
+  }
 }
 
 private class FakeAuthRepository(
@@ -748,13 +895,19 @@ private class FakeAuthRepository(
 }
 
 private class FakeUserRepository(
-  private val discoverableProfiles: List<PublicProfile> = emptyList(),
+  discoverableProfiles: List<PublicProfile> = emptyList(),
   private val allProfiles: List<PublicProfile> = discoverableProfiles,
+  private var failDirectoryInitially: Boolean = false,
 ) : UserRepository {
+  private val discoverableFlow = MutableStateFlow(discoverableProfiles)
   private val currentUserFlow =
     MutableStateFlow<UserProfile?>(
       UserProfile(uid = "u1", name = "Alice", email = "alice@example.com", discoverableByName = false)
     )
+
+  fun setDiscoverableProfiles(profiles: List<PublicProfile>) {
+    discoverableFlow.value = profiles
+  }
 
   override suspend fun ensureUserProfile(authUser: AuthUser, fallbackName: String?): Result<Unit> =
     Result.success(Unit)
@@ -773,16 +926,29 @@ private class FakeUserRepository(
   override suspend fun getPublicProfile(uid: String): Result<PublicProfile?> =
     Result.success(allProfiles.firstOrNull { it.uid == uid })
 
+  override fun observeDiscoverableProfiles(currentUserId: String): Flow<List<PublicProfile>> =
+    flow {
+      if (failDirectoryInitially) {
+        failDirectoryInitially = false
+        throw IllegalStateException("Temporary Firestore directory outage")
+      }
+      discoverableFlow
+        .map { list -> list.filter { it.uid != currentUserId && it.discoverableByName } }
+        .collect { emit(it) }
+    }
+
   override suspend fun searchDiscoverableProfiles(
     currentUserId: String,
     nameQuery: String,
   ): Result<List<PublicProfile>> {
     val trimmed = nameQuery.trim().lowercase()
     return Result.success(
-      discoverableProfiles.filter {
+      discoverableFlow.value.filter {
         it.uid != currentUserId &&
           it.discoverableByName &&
-          (trimmed.isEmpty() || it.name.lowercase().contains(trimmed))
+          (trimmed.isEmpty() ||
+            it.name.lowercase().contains(trimmed) ||
+            it.about.lowercase().contains(trimmed))
       }
     )
   }

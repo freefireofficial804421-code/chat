@@ -12,14 +12,16 @@ import com.example.domain.model.DeviceContact
 import com.example.domain.model.DirectoryCallOutcome
 import com.example.domain.model.MatchedContact
 import com.example.domain.model.PublicProfile
+import com.example.domain.repository.ChatRepository
 import com.example.domain.repository.UserRepository
 import com.example.domain.util.ValidationUtils
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -31,12 +33,15 @@ data class ContactsUiState(
   val isSyncingContacts: Boolean = false,
   val hasSyncedContacts: Boolean = false,
   val contactsPermissionDenied: Boolean = false,
+  val allDiscoverableUsers: List<PublicProfile> = emptyList(),
   val discoverableUsers: List<PublicProfile> = emptyList(),
+  val existingChatUserIds: Set<String> = emptySet(),
   val exactLookupProfile: PublicProfile? = null,
   val exactLookupAttempted: Boolean = false,
   val syncedRegistered: List<MatchedContact> = emptyList(),
   val syncedInviteList: List<DeviceContact> = emptyList(),
   val backendNotice: String? = null,
+  val discoverableError: String? = null,
   val errorMessage: String? = null,
 )
 
@@ -45,38 +50,39 @@ class ContactsViewModel(
   private val directoryService: DirectoryService,
   private val contactsReader: DeviceContactsReader?,
   val currentUserId: String,
+  private val chatRepository: ChatRepository? = null,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow(ContactsUiState())
   val uiState: StateFlow<ContactsUiState> = _uiState.asStateFlow()
 
-  private var searchDebounceJob: Job? = null
+  private var discoverableJob: Job? = null
 
   init {
-    loadDiscoverableProfiles("")
+    startObservingDiscoverableUsers()
+    observeExistingChats()
   }
 
   fun refresh() {
-    loadDiscoverableProfiles(_uiState.value.searchQuery)
+    startObservingDiscoverableUsers()
   }
 
   fun hasContactsPermission(): Boolean = contactsReader?.hasContactsPermission() == true
 
   fun onSearchQueryChange(query: String) {
-    _uiState.update {
-      it.copy(
+    _uiState.update { state ->
+      state.copy(
         searchQuery = query,
+        discoverableUsers = filterDiscoverableProfiles(state.allDiscoverableUsers, query),
         exactLookupProfile = null,
         exactLookupAttempted = false,
         errorMessage = null,
       )
     }
-    searchDebounceJob?.cancel()
-    searchDebounceJob =
-      viewModelScope.launch {
-        if (query.isNotBlank()) delay(250L)
-        loadDiscoverableProfiles(query)
-      }
+  }
+
+  fun clearSearch() {
+    onSearchQueryChange("")
   }
 
   fun onCountrySelected(country: CountryCode) {
@@ -340,39 +346,88 @@ class ContactsViewModel(
     }
   }
 
-  private fun loadDiscoverableProfiles(query: String) {
-    viewModelScope.launch {
-      _uiState.update { it.copy(isLoadingDiscoverable = true) }
-      try {
-        userRepository.searchDiscoverableProfiles(currentUserId, query).fold(
-          onSuccess = { list ->
-            _uiState.update {
-              it.copy(
-                isLoadingDiscoverable = false,
-                discoverableUsers = list,
-              )
-            }
-          },
-          onFailure = { error ->
-            Log.w(TAG, "Error loading discoverable profiles", error)
-            _uiState.update {
-              it.copy(
-                isLoadingDiscoverable = false,
-                errorMessage =
-                  error.toUserFriendlyFirestoreMessage("Unable to search discoverable users."),
-              )
-            }
-          },
+  private fun startObservingDiscoverableUsers() {
+    discoverableJob?.cancel()
+    if (currentUserId.isBlank()) {
+      _uiState.update {
+        it.copy(
+          isLoadingDiscoverable = false,
+          allDiscoverableUsers = emptyList(),
+          discoverableUsers = emptyList(),
+          discoverableError = null,
         )
-      } catch (e: CancellationException) {
-        throw e
       }
+      return
+    }
+    _uiState.update { it.copy(isLoadingDiscoverable = true, discoverableError = null) }
+    discoverableJob =
+      viewModelScope.launch {
+        try {
+          userRepository
+            .observeDiscoverableProfiles(currentUserId)
+            .collect { profiles ->
+              val sanitized =
+                profiles
+                  .filter { it.uid.isNotBlank() && it.uid != currentUserId && it.discoverableByName }
+                  .sortedBy { it.nameLower.ifBlank { it.name.lowercase() } }
+              _uiState.update { state ->
+                state.copy(
+                  isLoadingDiscoverable = false,
+                  allDiscoverableUsers = sanitized,
+                  discoverableUsers = filterDiscoverableProfiles(sanitized, state.searchQuery),
+                  discoverableError = null,
+                )
+              }
+            }
+        } catch (error: Throwable) {
+          val firestoreError =
+            generateSequence(error) { it.cause }.firstOrNull { it is FirebaseFirestoreException }
+          if (firestoreError == null && error is CancellationException) throw error
+          val cause = firestoreError ?: error
+          Log.w(TAG, "Error observing discoverable profiles", cause)
+          _uiState.update { state ->
+            state.copy(
+              isLoadingDiscoverable = false,
+              discoverableError =
+                cause.toUserFriendlyFirestoreMessage("Unable to load WOWO Chat user directory."),
+            )
+          }
+        }
+      }
+  }
+
+  private fun observeExistingChats() {
+    val repo = chatRepository ?: return
+    if (currentUserId.isBlank()) return
+    viewModelScope.launch {
+      repo
+        .observeUserChats(currentUserId)
+        .catch { /* non-critical badge enrichment; ignore stream errors */ }
+        .collect { chats ->
+          val partnerIds =
+            chats.mapNotNull { chat -> chat.otherParticipantId(currentUserId).takeIf { it.isNotBlank() } }.toSet()
+          _uiState.update { it.copy(existingChatUserIds = partnerIds) }
+        }
+    }
+  }
+
+  private fun filterDiscoverableProfiles(
+    profiles: List<PublicProfile>,
+    query: String,
+  ): List<PublicProfile> {
+    val trimmed = query.trim().lowercase()
+    if (trimmed.isEmpty()) return profiles
+    return profiles.filter { profile ->
+      profile.name.lowercase().contains(trimmed) ||
+        profile.nameLower.lowercase().contains(trimmed) ||
+        profile.about.lowercase().contains(trimmed) ||
+        profile.uid.lowercase().contains(trimmed)
     }
   }
 
   override fun onCleared() {
     super.onCleared()
-    searchDebounceJob?.cancel()
+    discoverableJob?.cancel()
   }
 
   private companion object {

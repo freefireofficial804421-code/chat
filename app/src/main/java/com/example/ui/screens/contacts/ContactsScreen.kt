@@ -27,10 +27,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Badge
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Contacts
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Group
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PersonSearch
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
@@ -149,6 +152,18 @@ fun ContactsScreen(
   val filteredDiscoverable =
     remember(uiState.discoverableUsers, syncedIds) {
       uiState.discoverableUsers.filterNot { it.uid in syncedIds }
+    }
+  val filteredSynced =
+    remember(uiState.syncedRegistered, queryTrimmed) {
+      if (queryTrimmed.isBlank()) uiState.syncedRegistered
+      else {
+        val q = queryTrimmed.lowercase()
+        uiState.syncedRegistered.filter {
+          it.contactName.lowercase().contains(q) ||
+            it.profile.name.lowercase().contains(q) ||
+            it.profile.about.lowercase().contains(q)
+        }
+      }
     }
   val filteredInviteList =
     remember(uiState.syncedInviteList, queryTrimmed) {
@@ -312,7 +327,7 @@ fun ContactsScreen(
             }
           }
 
-          // Contact Sync + Invitation Actions Card
+          // Compact Contact Sync + Invitation Quick Actions Card
           item(key = "sync_invite_card") {
             SyncAndInviteCard(
               isSyncing = uiState.isSyncingContacts,
@@ -343,18 +358,6 @@ fun ContactsScreen(
             )
           }
 
-          item(key = "my_wowo_id_card") {
-            MyWowoIdCard(
-              uid = viewModel.currentUserId,
-              onCopyUid = {
-                clipboardManager.setText(AnnotatedString(viewModel.currentUserId))
-                scope.launch {
-                  snackbarHostState.showSnackbar("WOWO User ID copied")
-                }
-              },
-            )
-          }
-
           // Exact Phone/Email Lookup Section
           if (uiState.exactLookupAttempted) {
             item(key = "exact_lookup_header") {
@@ -363,11 +366,13 @@ fun ContactsScreen(
             val exactProfile = uiState.exactLookupProfile
             if (exactProfile != null) {
               item(key = "exact_match_${exactProfile.uid}") {
+                val hasExistingChat = exactProfile.uid in uiState.existingChatUserIds
                 PublicProfileRowCard(
                   displayTitle = exactProfile.name,
                   subtitle = exactProfile.about.ifBlank { "Verified WOWO Chat account" },
                   photoUrl = exactProfile.profileImage,
-                  badgeText = "Verified Match",
+                  badgeText = if (hasExistingChat) "Open Chat" else "Verified Match",
+                  isEncrypted = exactProfile.publicKey.isNotBlank(),
                   testTag = "exact_match_card",
                   onClick = {
                     val chatId = ChatIdGenerator.generate(viewModel.currentUserId, exactProfile.uid)
@@ -385,72 +390,95 @@ fun ContactsScreen(
             }
           }
 
-          // Registered on WOWO Chat Section
-          val hasAnyRegistered =
-            uiState.syncedRegistered.isNotEmpty() || filteredDiscoverable.isNotEmpty()
+          // Registered on WOWO Chat (Live Firestore User Directory)
+          val totalRegisteredCount = filteredSynced.size + filteredDiscoverable.size
+          val hasAnyRegistered = totalRegisteredCount > 0
+
+          item(key = "section_registered_header") {
+            SectionHeader(
+              title = "Registered on WOWO Chat",
+              countBadge =
+                if (!uiState.isLoadingDiscoverable && uiState.discoverableError == null) {
+                  if (queryTrimmed.isBlank()) "$totalRegisteredCount" else "$totalRegisteredCount found"
+                } else {
+                  null
+                },
+              modifier = Modifier.testTag("section_registered_header"),
+            )
+          }
 
           if (uiState.isLoadingDiscoverable && !hasAnyRegistered) {
             item(key = "loading_discoverable") {
-              Box(modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp)) {
-                LoadingStateView("Searching discoverable users…")
+              Box(modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp)) {
+                LoadingStateView("Loading WOWO Chat users…")
               }
             }
+          } else if (uiState.discoverableError != null && !hasAnyRegistered) {
+            item(key = "directory_error") {
+              DirectoryErrorCard(
+                message = uiState.discoverableError!!,
+                onRetry = viewModel::refresh,
+              )
+            }
+          } else if (!hasAnyRegistered) {
+            item(key = "registered_empty") {
+              EmptyStateView(
+                icon = Icons.Outlined.Group,
+                title =
+                  if (queryTrimmed.isBlank()) stringResource(R.string.contacts_empty_title)
+                  else "No matching users found",
+                subtitle =
+                  if (queryTrimmed.isBlank()) stringResource(R.string.contacts_empty_subtitle)
+                  else "No discoverable WOWO Chat user matched \"$queryTrimmed\". Try another name, or look up an exact phone, email, or WOWO ID.",
+                actionLabel = if (queryTrimmed.isNotBlank()) "Clear Search" else null,
+                onAction = if (queryTrimmed.isNotBlank()) viewModel::clearSearch else null,
+                modifier = Modifier.testTag("contacts_empty_directory"),
+              )
+            }
           } else {
-            item(key = "section_registered_header") {
-              SectionHeader(
-                title = "Registered on WOWO Chat",
-                modifier = Modifier.testTag("section_registered_header"),
+            if (uiState.discoverableError != null) {
+              item(key = "directory_error_banner") {
+                InfoBanner(text = uiState.discoverableError!!, isError = true)
+              }
+            }
+            items(
+              items = filteredSynced,
+              key = { "matched_${it.profile.uid}" },
+            ) { matched: MatchedContact ->
+              val hasExistingChat = matched.profile.uid in uiState.existingChatUserIds
+              PublicProfileRowCard(
+                displayTitle = matched.contactName,
+                subtitle =
+                  matched.profile.about.ifBlank { "In your contacts • End-to-end encrypted" },
+                photoUrl = matched.profile.profileImage,
+                badgeText = if (hasExistingChat) "Open Chat" else "Contact",
+                isEncrypted = matched.profile.publicKey.isNotBlank(),
+                testTag = "contact_item_${matched.profile.uid}",
+                onClick = {
+                  val chatId =
+                    ChatIdGenerator.generate(viewModel.currentUserId, matched.profile.uid)
+                  onSelectContact(chatId, matched.profile.uid)
+                },
               )
             }
 
-            if (!hasAnyRegistered) {
-              item(key = "registered_empty") {
-                EmptyStateView(
-                  icon = Icons.Outlined.Group,
-                  title =
-                    if (queryTrimmed.isBlank()) stringResource(R.string.contacts_empty_title)
-                    else "No matching discoverable users",
-                  subtitle =
-                    if (queryTrimmed.isBlank()) stringResource(R.string.contacts_empty_subtitle)
-                    else "Only users who opt in to display-name discovery appear here. Try Lookup Exact Phone/Email above.",
-                )
-              }
-            } else {
-              items(
-                items = uiState.syncedRegistered,
-                key = { "matched_${it.profile.uid}" },
-              ) { matched: MatchedContact ->
-                PublicProfileRowCard(
-                  displayTitle = matched.contactName,
-                  subtitle =
-                    matched.profile.about.ifBlank { "In your contacts • End-to-end encrypted" },
-                  photoUrl = matched.profile.profileImage,
-                  badgeText = "Contact",
-                  testTag = "contact_item_${matched.profile.uid}",
-                  onClick = {
-                    val chatId =
-                      ChatIdGenerator.generate(viewModel.currentUserId, matched.profile.uid)
-                    onSelectContact(chatId, matched.profile.uid)
-                  },
-                )
-              }
-
-              items(
-                items = filteredDiscoverable,
-                key = { "discover_${it.uid}" },
-              ) { user ->
-                PublicProfileRowCard(
-                  displayTitle = user.name.ifBlank { "WOWO User" },
-                  subtitle = user.about.ifBlank { "Public display-name discovery" },
-                  photoUrl = user.profileImage,
-                  badgeText = "Discoverable",
-                  testTag = "contact_item_${user.uid}",
-                  onClick = {
-                    val chatId = ChatIdGenerator.generate(viewModel.currentUserId, user.uid)
-                    onSelectContact(chatId, user.uid)
-                  },
-                )
-              }
+            items(
+              items = filteredDiscoverable,
+              key = { "discover_${it.uid}" },
+            ) { user ->
+              val hasExistingChat = user.uid in uiState.existingChatUserIds
+              PublicProfileRowCard(
+                displayTitle = user.name.ifBlank { "WOWO User" },
+                subtitle = user.about.ifBlank { "Tap to start an encrypted chat" },
+                photoUrl = user.profileImage,
+                badgeText = if (hasExistingChat) "Open Chat" else "Start Chat",
+                isEncrypted = user.publicKey.isNotBlank(),
+                testTag = "contact_item_${user.uid}",
+                onClick = {
+                  val chatId = ChatIdGenerator.generate(viewModel.currentUserId, user.uid)
+                  onSelectContact(chatId, user.uid)
+                },
+              )
             }
           }
 
@@ -460,6 +488,7 @@ fun ContactsScreen(
               Spacer(modifier = Modifier.height(6.dp))
               SectionHeader(
                 title = "Invite to WOWO Chat",
+                countBadge = "${filteredInviteList.size}",
                 modifier = Modifier.testTag("section_invite_header"),
               )
             }
@@ -472,6 +501,19 @@ fun ContactsScreen(
                 onInviteClick = { openShareSheet(contact.displayName) },
               )
             }
+          }
+
+          item(key = "my_wowo_id_card") {
+            Spacer(modifier = Modifier.height(4.dp))
+            MyWowoIdCard(
+              uid = viewModel.currentUserId,
+              onCopyUid = {
+                clipboardManager.setText(AnnotatedString(viewModel.currentUserId))
+                scope.launch {
+                  snackbarHostState.showSnackbar("WOWO User ID copied")
+                }
+              },
+            )
           }
         }
       }
@@ -577,14 +619,83 @@ private fun MyWowoIdCard(
 @Composable
 private fun SectionHeader(
   title: String,
+  countBadge: String? = null,
   modifier: Modifier = Modifier,
 ) {
-  Text(
-    text = title,
-    style = MaterialTheme.typography.titleSmall,
-    color = OceanBlue,
-    modifier = modifier.padding(vertical = 4.dp),
-  )
+  Row(
+    modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    Text(
+      text = title,
+      style = MaterialTheme.typography.titleSmall,
+      color = OceanBlue,
+    )
+    if (!countBadge.isNullOrBlank()) {
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = ElectricBlueLight,
+      ) {
+        Text(
+          text = countBadge,
+          style = MaterialTheme.typography.labelSmall,
+          color = OceanBlue,
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun DirectoryErrorCard(
+  message: String,
+  onRetry: () -> Unit,
+) {
+  Card(
+    modifier = Modifier.fillMaxWidth().testTag("contacts_directory_error"),
+    shape = RoundedCornerShape(16.dp),
+    colors = CardDefaults.cardColors(containerColor = PureWhite),
+    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(18.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Icon(
+        imageVector = Icons.Outlined.ErrorOutline,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.error,
+        modifier = Modifier.size(30.dp),
+      )
+      Text(
+        text = "Unable to load user directory",
+        style = MaterialTheme.typography.titleMedium,
+        color = MidnightNavy,
+      )
+      Text(
+        text = message,
+        style = MaterialTheme.typography.bodySmall,
+        color = SlateGrey,
+      )
+      Button(
+        onClick = onRetry,
+        modifier = Modifier.testTag("contacts_retry_button"),
+        shape = RoundedCornerShape(12.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = PureWhite),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.Refresh,
+          contentDescription = null,
+          modifier = Modifier.size(16.dp),
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Retry")
+      }
+    }
+  }
 }
 
 @Composable
@@ -599,37 +710,14 @@ private fun SyncAndInviteCard(
 ) {
   Card(
     modifier = Modifier.fillMaxWidth().testTag("contacts_sync_card"),
-    shape = RoundedCornerShape(18.dp),
+    shape = RoundedCornerShape(16.dp),
     colors = CardDefaults.cardColors(containerColor = PureWhite),
     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
   ) {
     Column(
-      modifier = Modifier.fillMaxWidth().padding(16.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
+      modifier = Modifier.fillMaxWidth().padding(12.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-          imageVector = Icons.Outlined.Contacts,
-          contentDescription = null,
-          tint = ElectricBlue,
-          modifier = Modifier.size(22.dp),
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = "Private Contact Sync",
-            style = MaterialTheme.typography.titleMedium,
-            color = MidnightNavy,
-          )
-          Text(
-            text =
-              "Match phone contacts without uploading or storing your address book.",
-            style = MaterialTheme.typography.bodySmall,
-            color = SlateGrey,
-          )
-        }
-      }
-
       if (permissionDenied) {
         Surface(
           shape = RoundedCornerShape(12.dp),
@@ -637,10 +725,10 @@ private fun SyncAndInviteCard(
           border = BorderStroke(1.dp, DividerGrey),
           modifier = Modifier.fillMaxWidth().testTag("contacts_permission_denied_banner"),
         ) {
-          Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
               text =
-                "Contacts permission was declined. You can still search opt-in names, run exact phone/email lookup, or share an invite link.",
+                "Contacts permission was declined. You can still search users above, run exact phone/email lookup, or share an invite link.",
               style = MaterialTheme.typography.bodySmall,
               color = MidnightNavy,
             )
@@ -679,7 +767,7 @@ private fun SyncAndInviteCard(
 
       Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         OutlinedButton(
           onClick = onShareInvite,
@@ -722,6 +810,7 @@ private fun PublicProfileRowCard(
   subtitle: String,
   photoUrl: String,
   badgeText: String,
+  isEncrypted: Boolean = true,
   testTag: String,
   onClick: () -> Unit,
 ) {
@@ -751,16 +840,13 @@ private fun PublicProfileRowCard(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false),
           )
-          Spacer(modifier = Modifier.width(8.dp))
-          Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = ElectricBlueLight,
-          ) {
-            Text(
-              text = badgeText,
-              style = MaterialTheme.typography.labelSmall,
-              color = OceanBlue,
-              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+          if (isEncrypted) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Icon(
+              imageVector = Icons.Outlined.Lock,
+              contentDescription = "End-to-end encrypted",
+              tint = OnlineGreen,
+              modifier = Modifier.size(14.dp),
             )
           }
         }
@@ -773,9 +859,33 @@ private fun PublicProfileRowCard(
           overflow = TextOverflow.Ellipsis,
         )
       }
+      Spacer(modifier = Modifier.width(8.dp))
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = ElectricBlueLight,
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.ChatBubbleOutline,
+            contentDescription = null,
+            tint = OceanBlue,
+            modifier = Modifier.size(14.dp),
+          )
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(
+            text = badgeText,
+            style = MaterialTheme.typography.labelSmall,
+            color = OceanBlue,
+          )
+        }
+      }
+      Spacer(modifier = Modifier.width(4.dp))
       Icon(
         imageVector = Icons.Outlined.ChevronRight,
-        contentDescription = "Open chat",
+        contentDescription = "Start chat with $displayTitle",
         tint = SlateGrey,
       )
     }

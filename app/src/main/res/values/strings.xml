@@ -29,8 +29,8 @@
     <string name="chats_search_hint">Search conversations</string>
     <string name="chats_empty_title">No conversations yet</string>
     <string name="chats_empty_subtitle">Tap New Chat to start a one-to-one conversation with a registered contact.</string>
-    <string name="contacts_title">Contacts &amp; Discovery</string>
-    <string name="contacts_search_hint">Search opt-in names, exact phone, or email</string>
+    <string name="contacts_title">Start New Chat</string>
+    <string name="contacts_search_hint">Search users by name, bio, phone, or email</string>
     <string name="contacts_empty_title">No discoverable users yet</string>
     <string name="contacts_empty_subtitle">Sync phone contacts, search an exact phone/email, or invite friends to WOWO Chat.</string>
     <string name="invite_message_template">Join me on WOWO Chat for private end-to-end encrypted messaging: https://wowochat.app/invite</string>

@@ -133,6 +133,7 @@ private fun AuthenticatedWowoNavHost(
                   directoryService = appContainer.directoryService,
                   contactsReader = appContainer.deviceContactsReader,
                   currentUserId = currentUserId,
+                  chatRepository = appContainer.chatRepository,
                 )
               }
             },
