@@ -1,0 +1,6 @@
+{
+  "name": "WOWO Chat",
+  "description": "Real-time one-to-one Android messaging app built with Jetpack Compose, Material 3, and Firebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,499 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private owner-only WOWO Chat user account profile containing PII and personal settings.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name shown in contacts, chat lists, and profile."
+        },
+        "email": {
+          "type": "string",
+          "description": "Private account email address if available."
+        },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Private verified E.164 phone number if linked."
+        },
+        "profileImage": {
+          "type": "string",
+          "description": "Profile avatar https:// URL, compressed data:image/*;base64 URI (<= 20,000 chars), or empty string for initials fallback."
+        },
+        "about": {
+          "type": "string",
+          "description": "User status/about bio (up to 160 characters)."
+        },
+        "publicKey": {
+          "type": "string",
+          "description": "Base64 X.509 ECDH P-256 public identity key for E2EE."
+        },
+        "keyFingerprint": {
+          "type": "string",
+          "description": "Human-readable SHA-256 fingerprint of the user's public E2EE key."
+        },
+        "keyVersion": {
+          "type": "integer",
+          "description": "Positive E2EE identity key format version."
+        },
+        "discoverableByName": {
+          "type": "boolean",
+          "description": "Opt-in flag allowing discovery by display name in public_profiles."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-generated creation timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-generated last update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["uid", "name", "email", "phoneNumber", "profileImage", "createdAt", "updatedAt"]
+    },
+    "StarredMessage": {
+      "title": "StarredMessage",
+      "description": "Private owner-only reference to a starred message within a conversation.",
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "description": "ID of the target starred message."
+        },
+        "chatId": {
+          "type": "string",
+          "description": "Chat conversation ID containing the starred message."
+        },
+        "starredAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was starred."
+        }
+      },
+      "required": ["messageId", "chatId", "starredAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII public profile and E2EE key directory entry readable by signed-in users without exposing email or phoneNumber.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Public display name."
+        },
+        "nameLower": {
+          "type": "string",
+          "description": "Lowercase display name used for prefix queries when discoverableByName is true."
+        },
+        "profileImage": {
+          "type": "string",
+          "description": "Public profile avatar https:// URL, compressed data:image/*;base64 URI (<= 20,000 chars), or empty string."
+        },
+        "about": {
+          "type": "string",
+          "description": "Public status/about bio (up to 160 characters)."
+        },
+        "publicKey": {
+          "type": "string",
+          "description": "Base64 X.509 ECDH P-256 public identity key for E2EE."
+        },
+        "keyFingerprint": {
+          "type": "string",
+          "description": "SHA-256 fingerprint of the user's public E2EE key."
+        },
+        "keyVersion": {
+          "type": "integer",
+          "description": "Positive E2EE identity key format version."
+        },
+        "discoverableByName": {
+          "type": "boolean",
+          "description": "Opt-in flag allowing discovery by display name."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-generated last update timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "uid",
+        "name",
+        "nameLower",
+        "profileImage",
+        "about",
+        "publicKey",
+        "keyFingerprint",
+        "keyVersion",
+        "discoverableByName",
+        "updatedAt"
+      ]
+    },
+    "PhoneDirectoryEntry": {
+      "title": "PhoneDirectoryEntry",
+      "description": "Server-managed HMAC-SHA256 keyed index mapping a verified E.164 phone hash to a UID. Locked to Admin SDK only.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Verified owner UID."
+        },
+        "hmacVersion": {
+          "type": "integer",
+          "description": "Server HMAC key rotation version."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when directory index was written."
+        }
+      },
+      "required": ["uid", "hmacVersion", "updatedAt"]
+    },
+    "EmailDirectoryEntry": {
+      "title": "EmailDirectoryEntry",
+      "description": "Server-managed HMAC-SHA256 keyed index mapping a verified email hash to a UID. Locked to Admin SDK only.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Verified owner UID."
+        },
+        "hmacVersion": {
+          "type": "integer",
+          "description": "Server HMAC key rotation version."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when directory index was written."
+        }
+      },
+      "required": ["uid", "hmacVersion", "updatedAt"]
+    },
+    "DirectoryRateLimit": {
+      "title": "DirectoryRateLimit",
+      "description": "Server-managed sliding-window lookup rate limit state per UID. Locked to Admin SDK only.",
+      "type": "object",
+      "properties": {
+        "windowStartMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds of current rate limit window start."
+        },
+        "lookupCount": {
+          "type": "integer",
+          "description": "Number of exact lookups consumed in current window."
+        },
+        "batchSyncCount": {
+          "type": "integer",
+          "description": "Number of contact sync batches consumed in current window."
+        }
+      },
+      "required": ["windowStartMs", "lookupCount", "batchSyncCount"]
+    },
+    "ChatSummary": {
+      "title": "ChatSummary",
+      "description": "One-to-one conversation summary document between two participants.",
+      "type": "object",
+      "properties": {
+        "chatId": {
+          "type": "string",
+          "description": "Deterministic sorted pair identifier uidA_uidB matching document ID."
+        },
+        "participants": {
+          "type": "array",
+          "description": "Sorted list of exactly two participant UIDs."
+        },
+        "participantNames": {
+          "type": "object",
+          "description": "Denormalized map of participant UID to display name."
+        },
+        "participantPhotos": {
+          "type": "object",
+          "description": "Denormalized map of participant UID to profile avatar URL or compressed data:image/*;base64 URI."
+        },
+        "lastMessage": {
+          "type": "string",
+          "description": "Empty string for strict Phase 4 E2EE messages, or legacy plaintext preview."
+        },
+        "lastMessageE2eeVersion": {
+          "type": "integer",
+          "description": "E2EE envelope version for encrypted lastMessage preview (0 = legacy, >=1 = E2EE)."
+        },
+        "lastMessageCiphertext": {
+          "type": "string",
+          "description": "Base64 AES-256-GCM encrypted preview payload."
+        },
+        "lastMessageIv": {
+          "type": "string",
+          "description": "Base64 12-byte GCM IV for encrypted preview."
+        },
+        "lastMessageEphemeralKey": {
+          "type": "string",
+          "description": "Base64 ephemeral X.509 ECDH P-256 public key for encrypted preview."
+        },
+        "lastMessageWrappedKeys": {
+          "type": "object",
+          "description": "Per-participant wrapped AES content encryption keys keyed by UID."
+        },
+        "lastMessageTime": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest message via FieldValue.serverTimestamp()."
+        },
+        "lastMessageId": {
+          "type": "string",
+          "description": "Document ID of the most recent message in the chat."
+        },
+        "lastSenderId": {
+          "type": "string",
+          "description": "UID of the sender of the latest message."
+        },
+        "unreadCounts": {
+          "type": "object",
+          "description": "Map of participant UID to integer unread message count."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when chat was created via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "chatId",
+        "participants",
+        "participantNames",
+        "participantPhotos",
+        "lastMessage",
+        "lastMessageE2eeVersion",
+        "lastMessageCiphertext",
+        "lastMessageIv",
+        "lastMessageEphemeralKey",
+        "lastMessageWrappedKeys",
+        "lastMessageTime",
+        "lastMessageId",
+        "lastSenderId",
+        "unreadCounts",
+        "createdAt"
+      ]
+    },
+    "TypingState": {
+      "title": "TypingState",
+      "description": "Real-time transient typing indicator state inside a chat subcollection.",
+      "type": "object",
+      "properties": {
+        "isTyping": {
+          "type": "boolean",
+          "description": "True if participant is actively composing a message."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the typing state update (fresh within 15 seconds)."
+        }
+      },
+      "required": ["isTyping", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual end-to-end encrypted or legacy text message inside a one-to-one chat subcollection.",
+      "type": "object",
+      "properties": {
+        "chatId": {
+          "type": "string",
+          "description": "Parent chat document ID."
+        },
+        "senderId": {
+          "type": "string",
+          "description": "UID of the message sender."
+        },
+        "receiverId": {
+          "type": "string",
+          "description": "UID of the message recipient."
+        },
+        "participants": {
+          "type": "array",
+          "description": "Denormalized list of both participant UIDs matching parent chat."
+        },
+        "messageText": {
+          "type": "string",
+          "description": "Strictly empty string for E2EE messages; legacy plaintext preserved for older messages."
+        },
+        "e2eeVersion": {
+          "type": "integer",
+          "description": "E2EE envelope version (>=1 for Phase 4 messages)."
+        },
+        "ciphertext": {
+          "type": "string",
+          "description": "Base64 AES-256-GCM ciphertext payload."
+        },
+        "iv": {
+          "type": "string",
+          "description": "Base64 12-byte GCM initialization vector."
+        },
+        "ephemeralPublicKey": {
+          "type": "string",
+          "description": "Base64 ephemeral ECDH P-256 public key."
+        },
+        "wrappedKeys": {
+          "type": "object",
+          "description": "Map of participant UID to wrapped content encryption key."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when message was sent via FieldValue.serverTimestamp()."
+        },
+        "messageType": {
+          "type": "string",
+          "enum": ["TEXT", "IMAGE", "VIDEO", "DOCUMENT", "LOCATION", "LIVE_LOCATION"],
+          "description": "Message payload type."
+        },
+        "deliveryStatus": {
+          "type": "string",
+          "enum": ["SENT", "DELIVERED", "READ"],
+          "description": "Delivery lifecycle state."
+        },
+        "deliveredAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when recipient acknowledged delivery."
+        },
+        "readAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when recipient viewed message."
+        },
+        "isEdited": {
+          "type": "boolean",
+          "description": "True if sender edited message payload within 15 minutes."
+        },
+        "editedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when message was edited."
+        },
+        "isDeletedForEveryone": {
+          "type": "boolean",
+          "description": "True if sender deleted message for everyone within 24 hours."
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when message was deleted for everyone."
+        },
+        "replyToMessageId": {
+          "type": "string",
+          "description": "Optional parent message ID for quoted replies."
+        },
+        "isForwarded": {
+          "type": "boolean",
+          "description": "Optional flag indicating message was forwarded."
+        }
+      },
+      "required": [
+        "chatId",
+        "senderId",
+        "receiverId",
+        "participants",
+        "messageText",
+        "timestamp",
+        "messageType",
+        "deliveryStatus",
+        "e2eeVersion",
+        "ciphertext",
+        "iv",
+        "ephemeralPublicKey",
+        "wrappedKeys"
+      ]
+    },
+    "MediaChunk": {
+      "title": "MediaChunk",
+      "description": "AES-256-GCM encrypted binary chunk for E2EE chat photos, videos, and documents.",
+      "type": "object",
+      "properties": {
+        "mediaId": { "type": "string", "description": "Unique attachment identifier." },
+        "senderId": { "type": "string", "description": "UID of the sender who uploaded the chunk." },
+        "participants": { "type": "array", "description": "Sorted list of the two chat participant UIDs." },
+        "chunkIndex": { "type": "integer", "description": "Zero-based chunk index (0..32)." },
+        "ciphertext": { "type": "string", "description": "Base64 AES-256-GCM encrypted file bytes." },
+        "iv": { "type": "string", "description": "Base64 12-byte GCM initialization vector." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of chunk upload." }
+      },
+      "required": ["mediaId", "senderId", "participants", "chunkIndex", "ciphertext", "iv", "createdAt"]
+    },
+    "LiveLocation": {
+      "title": "LiveLocation",
+      "description": "E2EE real-time location sharing stream per participant inside a chat.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "UID of the participant sharing live location." },
+        "isActive": { "type": "boolean", "description": "True while live location is active, false when stopped." },
+        "expiresAt": { "type": "string", "format": "date-time", "description": "Automatic expiration timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last coordinate update timestamp." },
+        "e2eeVersion": { "type": "integer", "description": "E2EE envelope version." },
+        "ciphertext": { "type": "string", "description": "Base64 AES-256-GCM encrypted GPS payload or empty when stopped." },
+        "iv": { "type": "string", "description": "Base64 12-byte GCM IV or empty when stopped." },
+        "ephemeralPublicKey": { "type": "string", "description": "Base64 ephemeral P-256 key or empty when stopped." },
+        "wrappedKeys": { "type": "object", "description": "Per-participant wrapped keys or empty map when stopped." }
+      },
+      "required": ["uid", "isActive", "expiresAt", "updatedAt", "e2eeVersion", "ciphertext", "iv", "ephemeralPublicKey", "wrappedKeys"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private owner-only user profiles keyed by Firebase Auth UID."
+    },
+    "/users/{uid}/starred_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/StarredMessage" },
+      "description": "Private owner-only starred messages subcollection."
+    },
+    "/public_profiles/{uid}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Non-PII public profiles and E2EE public keys with opt-in display-name discovery."
+    },
+    "/phone_directory/{phoneHash}": {
+      "schema": { "$ref": "#/entities/PhoneDirectoryEntry" },
+      "description": "Server-only HMAC-SHA256 verified phone number directory (client reads/writes denied)."
+    },
+    "/email_directory/{emailHash}": {
+      "schema": { "$ref": "#/entities/EmailDirectoryEntry" },
+      "description": "Server-only HMAC-SHA256 verified email directory (client reads/writes denied)."
+    },
+    "/directory_rate_limits/{uid}": {
+      "schema": { "$ref": "#/entities/DirectoryRateLimit" },
+      "description": "Server-only rate-limiting buckets for directory lookups (client reads/writes denied)."
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatSummary" },
+      "description": "One-to-one conversation summaries keyed by sorted participant UIDs."
+    },
+    "/chats/{chatId}/typing_states/{uid}": {
+      "schema": { "$ref": "#/entities/TypingState" },
+      "description": "Transient typing indicator state per participant."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Chronological E2EE text, media, document, and location messages belonging to a specific one-to-one chat."
+    },
+    "/chats/{chatId}/media_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaChunk" },
+      "description": "Encrypted binary chunks for media and document attachments."
+    },
+    "/chats/{chatId}/live_locations/{uid}": {
+      "schema": { "$ref": "#/entities/LiveLocation" },
+      "description": "Encrypted real-time live location stream for each sharing participant."
+    }
+  }
+}
