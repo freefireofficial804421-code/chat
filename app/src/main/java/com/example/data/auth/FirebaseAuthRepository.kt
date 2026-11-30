@@ -44,6 +44,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
@@ -53,20 +54,22 @@ class FirebaseAuthRepository(
   private val directoryService: DirectoryService? = null,
 ) : AuthRepository {
 
-  override val authState: Flow<AuthUser?> = callbackFlow {
-    val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-      trySend(firebaseAuth.currentUser?.toAuthUser())
-    }
-    val idTokenListener = FirebaseAuth.IdTokenListener { firebaseAuth ->
-      trySend(firebaseAuth.currentUser?.toAuthUser())
-    }
-    auth.addAuthStateListener(listener)
-    auth.addIdTokenListener(idTokenListener)
-    awaitClose {
-      auth.removeAuthStateListener(listener)
-      auth.removeIdTokenListener(idTokenListener)
-    }
-  }
+  override val authState: Flow<AuthUser?> =
+    callbackFlow {
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+          trySend(firebaseAuth.currentUser?.toAuthUser())
+        }
+        val idTokenListener = FirebaseAuth.IdTokenListener { firebaseAuth ->
+          trySend(firebaseAuth.currentUser?.toAuthUser())
+        }
+        auth.addAuthStateListener(listener)
+        auth.addIdTokenListener(idTokenListener)
+        awaitClose {
+          auth.removeAuthStateListener(listener)
+          auth.removeIdTokenListener(idTokenListener)
+        }
+      }
+      .distinctUntilChanged()
 
   override fun currentUser(): AuthUser? = auth.currentUser?.toAuthUser()
 
@@ -176,6 +179,9 @@ class FirebaseAuthRepository(
       Result.success(user)
     } catch (e: CancellationException) {
       throw e
+    } catch (e: FirebaseAuthInvalidCredentialsException) {
+      Log.w(TAG, "Email sign-in rejected (${e.errorCode}): ${e.message}")
+      Result.failure(IllegalStateException(mapAuthException(e)))
     } catch (e: Exception) {
       Log.e(TAG, "Email sign-in failed", e)
       Result.failure(IllegalStateException(mapAuthException(e)))
@@ -229,6 +235,15 @@ class FirebaseAuthRepository(
       Result.success(authUser)
     } catch (e: CancellationException) {
       throw e
+    } catch (e: FirebaseAuthUserCollisionException) {
+      Log.w(TAG, "Email registration/linking collision: ${e.message}")
+      Result.failure(IllegalStateException(mapAuthException(e)))
+    } catch (e: FirebaseAuthWeakPasswordException) {
+      Log.w(TAG, "Email registration weak password: ${e.message}")
+      Result.failure(IllegalStateException(mapAuthException(e)))
+    } catch (e: FirebaseAuthInvalidCredentialsException) {
+      Log.w(TAG, "Email registration invalid credentials (${e.errorCode}): ${e.message}")
+      Result.failure(IllegalStateException(mapAuthException(e)))
     } catch (e: Exception) {
       Log.e(TAG, "Email registration/linking failed", e)
       Result.failure(IllegalStateException(mapAuthException(e)))
@@ -303,7 +318,16 @@ class FirebaseAuthRepository(
     if (resendToken != null) {
       builder.setForceResendingToken(resendToken)
     }
-    PhoneAuthProvider.verifyPhoneNumber(builder.build())
+    try {
+      auth.useAppLanguage()
+      PhoneAuthProvider.verifyPhoneNumber(builder.build())
+    } catch (e: Exception) {
+      Log.e(TAG, "PhoneAuthProvider.verifyPhoneNumber threw synchronously: ${e.message}", e)
+      val mapped =
+        if (e is FirebaseException) mapPhoneAuthException(e)
+        else e.localizedMessage ?: "Unable to start phone verification."
+      callbacks.onVerificationFailed(mapped)
+    }
   }
 
   override suspend fun verifyPhoneOtp(
@@ -312,7 +336,15 @@ class FirebaseAuthRepository(
     displayName: String?,
     linkToCurrent: Boolean,
   ): Result<AuthUser> {
-    val credential = PhoneAuthProvider.getCredential(verificationId, code.trim())
+    val credential =
+      try {
+        PhoneAuthProvider.getCredential(verificationId.trim(), code.trim())
+      } catch (e: Exception) {
+        Log.e(TAG, "Invalid OTP credential parameters: ${e.message}", e)
+        return Result.failure(
+          IllegalStateException("Invalid verification session or 6-digit OTP code.")
+        )
+      }
     return signInWithPhoneCredential(credential, displayName, linkToCurrent)
   }
 
@@ -375,6 +407,9 @@ class FirebaseAuthRepository(
       Result.success(authUser)
     } catch (e: CancellationException) {
       throw e
+    } catch (e: FirebaseAuthInvalidCredentialsException) {
+      Log.w(TAG, "Credential verification rejected (${e.errorCode}): ${e.message}")
+      Result.failure(IllegalStateException(mapAuthException(e)))
     } catch (e: Exception) {
       Log.e(TAG, "Authentication or provider linking failed", e)
       Result.failure(IllegalStateException(mapAuthException(e)))
@@ -419,7 +454,7 @@ class FirebaseAuthRepository(
         "ERROR_INVALID_EMAIL" ->
           "Please enter a valid email address."
         "ERROR_WRONG_PASSWORD", "ERROR_INVALID_CREDENTIAL" ->
-          "Incorrect email or password. Please check your credentials or use Forgot password."
+          "Incorrect email or password, or no account exists for this email yet. Check your details, switch to Create Account, or use Forgot password."
         else -> e.localizedMessage ?: "Invalid credentials. Please check your input."
       }
     }
@@ -452,49 +487,62 @@ class FirebaseAuthRepository(
   }
 
   private fun mapPhoneAuthException(e: FirebaseException): String {
+    val authCode = (e as? FirebaseAuthException)?.errorCode?.takeIf { it.isNotBlank() }
+    val rawMessage = e.localizedMessage.orEmpty().trim()
+    val codeSuffix =
+      when {
+        authCode != null -> " [$authCode]"
+        rawMessage.contains("17006") -> " [17006]"
+        else -> ""
+      }
+
     if (e is FirebaseNetworkException) {
       return "Network unavailable. Check your internet connection before requesting an OTP."
     }
     if (e is FirebaseTooManyRequestsException) {
-      return "SMS quota or rate limit reached for this device/number. Wait before retrying or use a Firebase test phone number."
+      return "SMS quota or rate limit reached for this device/number. Wait before retrying or use a Firebase test phone number.$codeSuffix"
     }
     if (e is FirebaseAuthInvalidCredentialsException) {
       return when (e.errorCode) {
         "ERROR_INVALID_PHONE_NUMBER" ->
           "Invalid mobile number format. Check your selected country code and digits."
-        else -> e.localizedMessage ?: "Invalid phone number or verification parameters."
+        else -> (rawMessage.ifBlank { "Invalid phone number or verification parameters." }) + codeSuffix
       }
     }
-    val rawMessage = e.localizedMessage.orEmpty()
+    if (rawMessage.contains("BILLING_NOT_ENABLED", ignoreCase = true)) {
+      return "Firebase Blaze billing is required for real SMS OTP delivery (BILLING_NOT_ENABLED). Enable Blaze billing in Firebase Console or add a Test Phone Number under Authentication -> Sign-in method -> Phone."
+    }
     if (
       rawMessage.contains("17006") ||
-        (e is FirebaseAuthException && e.errorCode == "ERROR_OPERATION_NOT_ALLOWED")
+        authCode == "ERROR_OPERATION_NOT_ALLOWED"
     ) {
-      return "Firebase rejected the SMS request (code 17006 / OPERATION_NOT_ALLOWED). Check Firebase Console -> Authentication -> Settings -> SMS region policy for this country code, ensure SHA-256 is registered, or test with a Firebase Console test phone number."
+      return "Firebase rejected the SMS request$codeSuffix. Check Firebase Console -> Authentication -> Settings -> SMS region policy (allow this country), verify Phone provider & Blaze billing, or use a Firebase test phone number. Details: ${rawMessage.take(140)}"
     }
     if (
-      rawMessage.contains("BILLING_NOT_ENABLED", ignoreCase = true)
-    ) {
-      return "Real SMS delivery is restricted without Blaze billing (BILLING_NOT_ENABLED). Use a Firebase Console test phone number for emulator/dev testing or upgrade the Firebase billing plan."
-    }
-    if (
-      rawMessage.contains("Integrity API error", ignoreCase = true) ||
+      authCode == "ERROR_CAPTCHA_CHECK_FAILED" ||
+        authCode == "ERROR_WEB_CONTEXT_CANCELED" ||
+        authCode == "ERROR_WEB_CONTEXT_ALREADY_PRESENTED" ||
+        rawMessage.contains("web operation was canceled", ignoreCase = true) ||
         rawMessage.contains("recaptcha", ignoreCase = true) ||
         rawMessage.contains("Chrome", ignoreCase = true)
     ) {
-      return "Play Integrity / reCAPTCHA check could not finish on this device. Register SHA-256 in Firebase Console, ensure Chrome is enabled for reCAPTCHA fallback, or use a Firebase test phone number."
+      return "Browser verification (reCAPTCHA) did not complete$codeSuffix. Tap Send OTP again and finish the verification screen until it returns to WOWO Chat (do not press Back), or use a Firebase Console test phone number."
     }
-    if (e is FirebaseAuthException) {
-      return when (e.errorCode) {
-        "ERROR_MISSING_CLIENT_IDENTIFIER", "ERROR_APP_NOT_AUTHORIZED" ->
-          "Play Integrity / reCAPTCHA verification failed. Register SHA-1 and SHA-256 in Firebase Console for com.aistudio.wowochat."
-        "ERROR_QUOTA_EXCEEDED" ->
-          "Daily Firebase SMS quota exceeded. Wait before retrying or use configured Firebase test phone numbers."
-        else -> rawMessage.ifBlank { "Phone verification failed (${e.errorCode})." }
-      }
+    if (
+      authCode == "ERROR_MISSING_CLIENT_IDENTIFIER" ||
+        authCode == "ERROR_APP_NOT_AUTHORIZED" ||
+        authCode == "ERROR_INVALID_APP_CREDENTIAL" ||
+        rawMessage.contains("Integrity API", ignoreCase = true)
+    ) {
+      return "App verification (Play Integrity / SHA-256) failed$codeSuffix. Register both SHA-1 & SHA-256 for com.aistudio.wowochat in Firebase Console -> Project Settings, or use a Firebase test phone number. Details: ${rawMessage.take(140)}"
     }
-    return rawMessage.ifBlank {
-      "Phone verification could not start. Check SMS region policy, SHA-256, and network connectivity."
+    if (authCode == "ERROR_QUOTA_EXCEEDED") {
+      return "Daily Firebase SMS quota exceeded$codeSuffix. Wait before retrying or use Firebase test phone numbers."
+    }
+    return if (rawMessage.isNotBlank()) {
+      "$rawMessage$codeSuffix"
+    } else {
+      "Phone verification failed$codeSuffix. Check SHA-256, SMS region policy, billing, and network."
     }
   }
 

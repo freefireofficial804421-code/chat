@@ -511,8 +511,18 @@ private fun PhoneOtpAuthForm(
       )
     }
     Spacer(modifier = Modifier.height(8.dp))
+    val previewNormalized =
+      com.example.domain.util.ValidationUtils.normalizePhoneNumber(
+        uiState.phoneNumber,
+        uiState.selectedCountry.dialCode,
+      )
     Text(
-      text = "Selected country code is ${uiState.selectedCountry.dialCode} (${uiState.selectedCountry.name}). Enter your mobile number without repeating the country code.",
+      text =
+        if (previewNormalized.isNotBlank()) {
+          "OTP will be sent to $previewNormalized (${uiState.selectedCountry.name})."
+        } else {
+          "Selected country code is ${uiState.selectedCountry.dialCode} (${uiState.selectedCountry.name}). Enter your mobile number."
+        },
       style = MaterialTheme.typography.bodySmall,
       color = SlateGrey,
     )
@@ -526,14 +536,33 @@ private fun PhoneOtpAuthForm(
     ) {
       if (isSending) {
         CircularProgressIndicator(
-          modifier = Modifier.size(22.dp),
+          modifier = Modifier.size(20.dp),
           color = PureWhite,
           strokeWidth = 2.dp,
         )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(text = "Sending OTP…")
       } else {
         Text(text = stringResource(R.string.auth_send_otp))
       }
     }
+    if (isSending) {
+      Spacer(modifier = Modifier.height(6.dp))
+      Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        TextButton(
+          onClick = onChangeNumber,
+          modifier = Modifier.testTag("auth_cancel_send_otp_button"),
+        ) {
+          Text("Cancel", color = OceanBlue)
+        }
+      }
+    }
+    Spacer(modifier = Modifier.height(8.dp))
+    Text(
+      text = "If a browser verification (reCAPTCHA) screen opens, complete it and wait for it to return automatically.",
+      style = MaterialTheme.typography.bodySmall,
+      color = SlateGrey,
+    )
   } else {
     val targetPhone =
       codeSentState?.phoneNumber

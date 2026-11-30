@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 
 class FirestoreUserRepository(
@@ -26,152 +28,170 @@ class FirestoreUserRepository(
   private val identityKeyStore: IdentityKeyStore,
 ) : UserRepository {
 
+  private val profileWriteMutex = Mutex()
+
   private fun requireUserId(): String =
     auth.currentUser?.uid
       ?: throw IllegalStateException("User must be signed in before accessing user profiles.")
 
   override suspend fun ensureUserProfile(authUser: AuthUser, fallbackName: String?): Result<Unit> {
     val path = "$USERS_COLLECTION/${authUser.uid}"
-    return try {
-      val uid = requireUserId()
-      check(uid == authUser.uid) { "Authenticated user changed; refusing profile sync." }
+    return profileWriteMutex.withLock {
+      try {
+        val uid = requireUserId()
+        check(uid == authUser.uid) { "Authenticated user changed; refusing profile sync." }
 
-      val identityKey = identityKeyStore.getOrCreateIdentityKey(uid)
-      val userRef = db.collection(USERS_COLLECTION).document(uid)
-      val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
-      val existingUserSnap = userRef.get().await()
-      val existingPublicSnap = publicRef.get().await()
+        val identityKey = identityKeyStore.getOrCreateIdentityKey(uid)
+        val userRef = db.collection(USERS_COLLECTION).document(uid)
+        val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
+        val existingUserSnap = userRef.get().await()
+        val existingPublicSnap = publicRef.get().await()
 
-      val resolvedDefaultName =
-        listOfNotNull(
-            fallbackName?.trim()?.takeIf { it.isNotEmpty() },
-            authUser.displayName.trim().takeIf { it.isNotEmpty() },
-            authUser.email.substringBefore("@").takeIf { it.isNotBlank() },
-            authUser.phoneNumber.takeIf { it.isNotBlank() }?.let { "User ${it.takeLast(4)}" },
-          )
-          .firstOrNull()
-          ?.take(ValidationUtils.MAX_NAME_LENGTH) ?: "WOWO User"
+        val resolvedDefaultName =
+          listOfNotNull(
+              fallbackName?.trim()?.takeIf { it.isNotEmpty() },
+              authUser.displayName.trim().takeIf { it.isNotEmpty() },
+              authUser.email.substringBefore("@").takeIf { it.isNotBlank() },
+              authUser.phoneNumber.takeIf { it.isNotBlank() }?.let { "User ${it.takeLast(4)}" },
+            )
+            .firstOrNull()
+            ?.take(ValidationUtils.MAX_NAME_LENGTH) ?: "WOWO User"
 
-      val hasExistingUser = existingUserSnap.exists()
-      val existingEmailPrefix = authUser.email.substringBefore("@")
-      val currentName = existingUserSnap.getString("name").orEmpty()
-      val shouldReplaceNameWithFallback =
-        !fallbackName.isNullOrBlank() &&
-          (currentName.isBlank() ||
-            currentName == "WOWO User" ||
-            (existingEmailPrefix.isNotBlank() && currentName == existingEmailPrefix) ||
-            currentName.startsWith("User "))
+        val hasExistingUser = existingUserSnap.exists()
+        val existingEmailPrefix = authUser.email.substringBefore("@")
+        val currentName = existingUserSnap.getString("name").orEmpty()
+        val shouldReplaceNameWithFallback =
+          !fallbackName.isNullOrBlank() &&
+            (currentName.isBlank() ||
+              currentName == "WOWO User" ||
+              (existingEmailPrefix.isNotBlank() && currentName == existingEmailPrefix) ||
+              currentName.startsWith("User "))
 
-      val batch = db.batch()
-      val resolvedName: String
-      val resolvedPhoto: String
-      val resolvedAbout: String
-      val resolvedDiscoverable: Boolean
+        val batch = db.batch()
+        val resolvedName: String
+        val resolvedPhoto: String
+        val resolvedAbout: String
+        val resolvedDiscoverable: Boolean
 
-      if (!hasExistingUser) {
-        resolvedName = resolvedDefaultName
-        resolvedPhoto =
-          authUser.photoUrl.takeIf { ValidationUtils.isValidProfileImage(it) }.orEmpty()
-        resolvedAbout = UserProfile.DEFAULT_ABOUT
-        resolvedDiscoverable = true
-
-        val createPrivatePayload =
-          mapOf(
-            "uid" to uid,
-            "name" to resolvedName,
-            "email" to authUser.email.take(120),
-            "phoneNumber" to authUser.phoneNumber.take(25),
-            "profileImage" to resolvedPhoto,
-            "about" to resolvedAbout,
-            "publicKey" to identityKey.publicKeyBase64,
-            "keyFingerprint" to identityKey.fingerprint,
-            "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
-            "discoverableByName" to resolvedDiscoverable,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp(),
-          )
-        batch.set(userRef, createPrivatePayload)
-      } else {
-        resolvedName =
-          (if (shouldReplaceNameWithFallback || currentName.isBlank() || currentName == "WOWO User") {
-              resolvedDefaultName
-            } else {
-              currentName
-            })
-            .take(ValidationUtils.MAX_NAME_LENGTH)
-        val hasStoredPhoto = existingUserSnap.contains("profileImage")
-        val existingPhoto = existingUserSnap.getString("profileImage").orEmpty()
-        resolvedPhoto =
-          if (hasStoredPhoto) {
-            existingPhoto
-          } else {
+        if (!hasExistingUser) {
+          resolvedName = resolvedDefaultName
+          resolvedPhoto =
             authUser.photoUrl.takeIf { ValidationUtils.isValidProfileImage(it) }.orEmpty()
+          resolvedAbout = UserProfile.DEFAULT_ABOUT
+          resolvedDiscoverable = true
+
+          val createPrivatePayload =
+            mapOf(
+              "uid" to uid,
+              "name" to resolvedName,
+              "email" to authUser.email.take(120),
+              "phoneNumber" to authUser.phoneNumber.take(25),
+              "profileImage" to resolvedPhoto,
+              "about" to resolvedAbout,
+              "publicKey" to identityKey.publicKeyBase64,
+              "keyFingerprint" to identityKey.fingerprint,
+              "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
+              "discoverableByName" to resolvedDiscoverable,
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          batch.set(userRef, createPrivatePayload)
+        } else {
+          resolvedName =
+            (if (shouldReplaceNameWithFallback || currentName.isBlank() || currentName == "WOWO User") {
+                resolvedDefaultName
+              } else {
+                currentName
+              })
+              .take(ValidationUtils.MAX_NAME_LENGTH)
+          val hasStoredPhoto = existingUserSnap.contains("profileImage")
+          val existingPhoto = existingUserSnap.getString("profileImage").orEmpty()
+          resolvedPhoto =
+            when {
+              hasStoredPhoto && ValidationUtils.isValidProfileImage(existingPhoto) -> existingPhoto
+              else -> authUser.photoUrl.takeIf { ValidationUtils.isValidProfileImage(it) }.orEmpty()
+            }
+          resolvedAbout =
+            (existingUserSnap.getString("about")?.takeIf { it.isNotBlank() }
+              ?: UserProfile.DEFAULT_ABOUT)
+              .take(ValidationUtils.MAX_ABOUT_LENGTH)
+          resolvedDiscoverable = existingUserSnap.getBoolean("discoverableByName") ?: true
+
+          val existingEmail = existingUserSnap.getString("email").orEmpty()
+          // firestore.rules allows changing email on update ONLY when email_verified == true in token
+          val resolvedEmail =
+            when {
+              authUser.email.isNotBlank() &&
+                (existingEmail == authUser.email || authUser.emailVerified) -> authUser.email
+              else -> existingEmail
+            }.take(120)
+
+          val existingPhone = existingUserSnap.getString("phoneNumber").orEmpty()
+          val resolvedPhone =
+            (authUser.phoneNumber.takeIf { it.isNotBlank() } ?: existingPhone).take(25)
+
+          val updates =
+            mutableMapOf<String, Any>(
+              "name" to resolvedName,
+              "email" to resolvedEmail,
+              "phoneNumber" to resolvedPhone,
+              "profileImage" to resolvedPhoto,
+              "publicKey" to identityKey.publicKeyBase64,
+              "keyFingerprint" to identityKey.fingerprint,
+              "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          if (existingUserSnap.getString("about").isNullOrBlank()) {
+            updates["about"] = resolvedAbout
           }
-        resolvedAbout =
-          existingUserSnap.getString("about")?.takeIf { it.isNotBlank() } ?: UserProfile.DEFAULT_ABOUT
-        resolvedDiscoverable = existingUserSnap.getBoolean("discoverableByName") ?: true
-
-        val updates =
-          mutableMapOf<String, Any>(
-            "name" to resolvedName,
-            "email" to (authUser.email.takeIf { it.isNotBlank() }
-              ?: existingUserSnap.getString("email").orEmpty()).take(120),
-            "phoneNumber" to (authUser.phoneNumber.takeIf { it.isNotBlank() }
-              ?: existingUserSnap.getString("phoneNumber").orEmpty()).take(25),
-            "profileImage" to resolvedPhoto,
-            "publicKey" to identityKey.publicKeyBase64,
-            "keyFingerprint" to identityKey.fingerprint,
-            "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
-            "updatedAt" to FieldValue.serverTimestamp(),
-          )
-        if (existingUserSnap.getString("about").isNullOrBlank()) {
-          updates["about"] = resolvedAbout
+          if (existingUserSnap.getBoolean("discoverableByName") == null) {
+            updates["discoverableByName"] = resolvedDiscoverable
+          }
+          batch.update(userRef, updates)
         }
-        if (existingUserSnap.getBoolean("discoverableByName") == null) {
-          updates["discoverableByName"] = resolvedDiscoverable
+
+        val resolvedNameLower =
+          resolvedName.lowercase().take(ValidationUtils.MAX_NAME_LENGTH).ifBlank { "wowo user" }
+        if (!existingPublicSnap.exists()) {
+          // Strictly non-PII public profile (never contains email or phoneNumber)
+          val createPublicPayload =
+            mapOf(
+              "uid" to uid,
+              "name" to resolvedName,
+              "nameLower" to resolvedNameLower,
+              "profileImage" to resolvedPhoto,
+              "about" to resolvedAbout,
+              "publicKey" to identityKey.publicKeyBase64,
+              "keyFingerprint" to identityKey.fingerprint,
+              "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
+              "discoverableByName" to resolvedDiscoverable,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          batch.set(publicRef, createPublicPayload)
+        } else {
+          val publicUpdates =
+            mapOf(
+              "name" to resolvedName,
+              "nameLower" to resolvedNameLower,
+              "profileImage" to resolvedPhoto,
+              "about" to resolvedAbout,
+              "publicKey" to identityKey.publicKeyBase64,
+              "keyFingerprint" to identityKey.fingerprint,
+              "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
+              "discoverableByName" to resolvedDiscoverable,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          batch.update(publicRef, publicUpdates)
         }
-        batch.update(userRef, updates)
-      }
 
-      if (!existingPublicSnap.exists()) {
-        // Strictly non-PII public profile (never contains email or phoneNumber)
-        val createPublicPayload =
-          mapOf(
-            "uid" to uid,
-            "name" to resolvedName,
-            "nameLower" to resolvedName.lowercase(),
-            "profileImage" to resolvedPhoto,
-            "about" to resolvedAbout,
-            "publicKey" to identityKey.publicKeyBase64,
-            "keyFingerprint" to identityKey.fingerprint,
-            "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
-            "discoverableByName" to resolvedDiscoverable,
-            "updatedAt" to FieldValue.serverTimestamp(),
-          )
-        batch.set(publicRef, createPublicPayload)
-      } else {
-        val publicUpdates =
-          mapOf(
-            "name" to resolvedName,
-            "nameLower" to resolvedName.lowercase(),
-            "profileImage" to resolvedPhoto,
-            "about" to resolvedAbout,
-            "publicKey" to identityKey.publicKeyBase64,
-            "keyFingerprint" to identityKey.fingerprint,
-            "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
-            "discoverableByName" to resolvedDiscoverable,
-            "updatedAt" to FieldValue.serverTimestamp(),
-          )
-        batch.update(publicRef, publicUpdates)
+        batch.commit().await()
+        Result.success(Unit)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.WRITE, path, auth)
+        Result.failure(e)
       }
-
-      batch.commit().await()
-      Result.success(Unit)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.WRITE, path, auth)
-      Result.failure(e)
     }
   }
 
@@ -364,56 +384,58 @@ class FirestoreUserRepository(
       )
     }
     val path = "$USERS_COLLECTION/$uid"
-    return try {
-      val currentUid = requireUserId()
-      check(currentUid == uid) { "Refusing cross-user profile update." }
-      val userRef = db.collection(USERS_COLLECTION).document(uid)
-      val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
-      val publicSnap = publicRef.get().await()
+    return profileWriteMutex.withLock {
+      try {
+        val currentUid = requireUserId()
+        check(currentUid == uid) { "Refusing cross-user profile update." }
+        val userRef = db.collection(USERS_COLLECTION).document(uid)
+        val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
+        val publicSnap = publicRef.get().await()
 
-      val publicPhoto =
-        if (publicSnap.exists()) publicSnap.getString("profileImage").orEmpty() else ""
+        val publicPhoto =
+          if (publicSnap.exists()) publicSnap.getString("profileImage").orEmpty() else ""
 
-      val batch = db.batch()
-      batch.update(
-        userRef,
-        mapOf("name" to trimmedName, "updatedAt" to FieldValue.serverTimestamp()),
-      )
-      if (publicSnap.exists()) {
+        val batch = db.batch()
         batch.update(
-          publicRef,
-          mapOf(
-            "name" to trimmedName,
-            "nameLower" to trimmedName.lowercase(),
-            "updatedAt" to FieldValue.serverTimestamp(),
-          ),
+          userRef,
+          mapOf("name" to trimmedName, "updatedAt" to FieldValue.serverTimestamp()),
         )
-      }
-      batch.commit().await()
-
-      val chatsSnap =
-        db.collection(CHATS_COLLECTION).whereArrayContains("participants", uid).get().await()
-      if (!chatsSnap.isEmpty) {
-        for (chunk in chatsSnap.documents.chunked(400)) {
-          val chatBatch = db.batch()
-          for (doc in chunk) {
-            chatBatch.update(
-              doc.reference,
-              mapOf(
-                "participantNames.$uid" to trimmedName,
-                "participantPhotos.$uid" to publicPhoto,
-              ),
-            )
-          }
-          chatBatch.commit().await()
+        if (publicSnap.exists()) {
+          batch.update(
+            publicRef,
+            mapOf(
+              "name" to trimmedName,
+              "nameLower" to trimmedName.lowercase().take(ValidationUtils.MAX_NAME_LENGTH),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
         }
+        batch.commit().await()
+
+        val chatsSnap =
+          db.collection(CHATS_COLLECTION).whereArrayContains("participants", uid).get().await()
+        if (!chatsSnap.isEmpty) {
+          for (chunk in chatsSnap.documents.chunked(400)) {
+            val chatBatch = db.batch()
+            for (doc in chunk) {
+              chatBatch.update(
+                doc.reference,
+                mapOf(
+                  "participantNames.$uid" to trimmedName,
+                  "participantPhotos.$uid" to publicPhoto,
+                ),
+              )
+            }
+            chatBatch.commit().await()
+          }
+        }
+        Result.success(Unit)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.UPDATE, path, auth)
+        Result.failure(e)
       }
-      Result.success(Unit)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.UPDATE, path, auth)
-      Result.failure(e)
     }
   }
 
@@ -426,31 +448,33 @@ class FirestoreUserRepository(
     }
     val resolvedAbout = trimmedAbout.ifBlank { UserProfile.DEFAULT_ABOUT }
     val path = "$USERS_COLLECTION/$uid"
-    return try {
-      val currentUid = requireUserId()
-      check(currentUid == uid) { "Refusing cross-user profile update." }
-      val userRef = db.collection(USERS_COLLECTION).document(uid)
-      val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
-      val publicSnap = publicRef.get().await()
+    return profileWriteMutex.withLock {
+      try {
+        val currentUid = requireUserId()
+        check(currentUid == uid) { "Refusing cross-user profile update." }
+        val userRef = db.collection(USERS_COLLECTION).document(uid)
+        val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
+        val publicSnap = publicRef.get().await()
 
-      val batch = db.batch()
-      batch.update(
-        userRef,
-        mapOf("about" to resolvedAbout, "updatedAt" to FieldValue.serverTimestamp()),
-      )
-      if (publicSnap.exists()) {
+        val batch = db.batch()
         batch.update(
-          publicRef,
+          userRef,
           mapOf("about" to resolvedAbout, "updatedAt" to FieldValue.serverTimestamp()),
         )
+        if (publicSnap.exists()) {
+          batch.update(
+            publicRef,
+            mapOf("about" to resolvedAbout, "updatedAt" to FieldValue.serverTimestamp()),
+          )
+        }
+        batch.commit().await()
+        Result.success(Unit)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.UPDATE, path, auth)
+        Result.failure(e)
       }
-      batch.commit().await()
-      Result.success(Unit)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.UPDATE, path, auth)
-      Result.failure(e)
     }
   }
 
@@ -461,125 +485,130 @@ class FirestoreUserRepository(
       )
     }
     val path = "$USERS_COLLECTION/$uid"
-    return try {
-      val currentUid = requireUserId()
-      check(currentUid == uid) { "Refusing cross-user profile photo update." }
-      val userRef = db.collection(USERS_COLLECTION).document(uid)
-      val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
-      val userSnap = userRef.get().await()
-      val publicSnap = publicRef.get().await()
+    return profileWriteMutex.withLock {
+      try {
+        val currentUid = requireUserId()
+        check(currentUid == uid) { "Refusing cross-user profile photo update." }
+        val userRef = db.collection(USERS_COLLECTION).document(uid)
+        val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
+        val userSnap = userRef.get().await()
+        val publicSnap = publicRef.get().await()
 
-      val resolvedName =
-        (publicSnap.getString("name")?.takeIf { it.isNotBlank() }
-          ?: userSnap.getString("name")?.takeIf { it.isNotBlank() }
-          ?: "WOWO User")
-          .take(ValidationUtils.MAX_NAME_LENGTH)
+        val resolvedName =
+          (publicSnap.getString("name")?.takeIf { it.isNotBlank() }
+            ?: userSnap.getString("name")?.takeIf { it.isNotBlank() }
+            ?: "WOWO User")
+            .take(ValidationUtils.MAX_NAME_LENGTH)
 
-      val batch = db.batch()
-      batch.update(
-        userRef,
-        mapOf("profileImage" to imageDataUri, "updatedAt" to FieldValue.serverTimestamp()),
-      )
-      if (publicSnap.exists()) {
+        val batch = db.batch()
         batch.update(
-          publicRef,
+          userRef,
           mapOf("profileImage" to imageDataUri, "updatedAt" to FieldValue.serverTimestamp()),
         )
-      } else {
-        val identityKey = identityKeyStore.getOrCreateIdentityKey(uid)
-        batch.set(
-          publicRef,
-          mapOf(
-            "uid" to uid,
-            "name" to resolvedName,
-            "nameLower" to resolvedName.lowercase(),
-            "profileImage" to imageDataUri,
-            "about" to (userSnap.getString("about")?.takeIf { it.isNotBlank() }
-              ?: UserProfile.DEFAULT_ABOUT),
-            "publicKey" to identityKey.publicKeyBase64,
-            "keyFingerprint" to identityKey.fingerprint,
-            "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
-            "discoverableByName" to (userSnap.getBoolean("discoverableByName") ?: true),
-            "updatedAt" to FieldValue.serverTimestamp(),
-          ),
-        )
-      }
-      batch.commit().await()
-
-      val chatsSnap =
-        db.collection(CHATS_COLLECTION).whereArrayContains("participants", uid).get().await()
-      if (!chatsSnap.isEmpty) {
-        for (chunk in chatsSnap.documents.chunked(400)) {
-          val chatBatch = db.batch()
-          for (doc in chunk) {
-            chatBatch.update(
-              doc.reference,
-              mapOf(
-                "participantNames.$uid" to resolvedName,
-                "participantPhotos.$uid" to imageDataUri,
-              ),
-            )
-          }
-          chatBatch.commit().await()
+        if (publicSnap.exists()) {
+          batch.update(
+            publicRef,
+            mapOf("profileImage" to imageDataUri, "updatedAt" to FieldValue.serverTimestamp()),
+          )
+        } else {
+          val identityKey = identityKeyStore.getOrCreateIdentityKey(uid)
+          batch.set(
+            publicRef,
+            mapOf(
+              "uid" to uid,
+              "name" to resolvedName,
+              "nameLower" to resolvedName.lowercase().take(ValidationUtils.MAX_NAME_LENGTH),
+              "profileImage" to imageDataUri,
+              "about" to (userSnap.getString("about")?.takeIf { it.isNotBlank() }
+                ?: UserProfile.DEFAULT_ABOUT),
+              "publicKey" to identityKey.publicKeyBase64,
+              "keyFingerprint" to identityKey.fingerprint,
+              "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
+              "discoverableByName" to (userSnap.getBoolean("discoverableByName") ?: true),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
         }
+        batch.commit().await()
+
+        val chatsSnap =
+          db.collection(CHATS_COLLECTION).whereArrayContains("participants", uid).get().await()
+        if (!chatsSnap.isEmpty) {
+          for (chunk in chatsSnap.documents.chunked(400)) {
+            val chatBatch = db.batch()
+            for (doc in chunk) {
+              chatBatch.update(
+                doc.reference,
+                mapOf(
+                  "participantNames.$uid" to resolvedName,
+                  "participantPhotos.$uid" to imageDataUri,
+                ),
+              )
+            }
+            chatBatch.commit().await()
+          }
+        }
+        Result.success(Unit)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.UPDATE, path, auth)
+        Result.failure(e)
       }
-      Result.success(Unit)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.UPDATE, path, auth)
-      Result.failure(e)
     }
   }
 
   override suspend fun updateDiscoverableByName(uid: String, discoverable: Boolean): Result<Unit> {
     val path = "$PUBLIC_PROFILES_COLLECTION/$uid"
-    return try {
-      val currentUid = requireUserId()
-      check(currentUid == uid) { "Refusing cross-user privacy setting update." }
-      val userRef = db.collection(USERS_COLLECTION).document(uid)
-      val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
-      val publicSnap = publicRef.get().await()
+    return profileWriteMutex.withLock {
+      try {
+        val currentUid = requireUserId()
+        check(currentUid == uid) { "Refusing cross-user privacy setting update." }
+        val userRef = db.collection(USERS_COLLECTION).document(uid)
+        val publicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(uid)
+        val publicSnap = publicRef.get().await()
 
-      val batch = db.batch()
-      batch.update(
-        userRef,
-        mapOf("discoverableByName" to discoverable, "updatedAt" to FieldValue.serverTimestamp()),
-      )
-      if (publicSnap.exists()) {
+        val batch = db.batch()
         batch.update(
-          publicRef,
+          userRef,
           mapOf("discoverableByName" to discoverable, "updatedAt" to FieldValue.serverTimestamp()),
         )
-      } else {
-        val currentUserSnap = userRef.get().await()
-        val identityKey = identityKeyStore.getOrCreateIdentityKey(uid)
-        val name =
-          currentUserSnap.getString("name")?.takeIf { it.isNotBlank() } ?: "WOWO User"
-        batch.set(
-          publicRef,
-          mapOf(
-            "uid" to uid,
-            "name" to name,
-            "nameLower" to name.lowercase(),
-            "profileImage" to currentUserSnap.getString("profileImage").orEmpty(),
-            "about" to (currentUserSnap.getString("about")?.takeIf { it.isNotBlank() }
-              ?: UserProfile.DEFAULT_ABOUT),
-            "publicKey" to identityKey.publicKeyBase64,
-            "keyFingerprint" to identityKey.fingerprint,
-            "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
-            "discoverableByName" to discoverable,
-            "updatedAt" to FieldValue.serverTimestamp(),
-          ),
-        )
+        if (publicSnap.exists()) {
+          batch.update(
+            publicRef,
+            mapOf("discoverableByName" to discoverable, "updatedAt" to FieldValue.serverTimestamp()),
+          )
+        } else {
+          val currentUserSnap = userRef.get().await()
+          val identityKey = identityKeyStore.getOrCreateIdentityKey(uid)
+          val name =
+            (currentUserSnap.getString("name")?.takeIf { it.isNotBlank() } ?: "WOWO User")
+              .take(ValidationUtils.MAX_NAME_LENGTH)
+          batch.set(
+            publicRef,
+            mapOf(
+              "uid" to uid,
+              "name" to name,
+              "nameLower" to name.lowercase().take(ValidationUtils.MAX_NAME_LENGTH),
+              "profileImage" to currentUserSnap.getString("profileImage").orEmpty(),
+              "about" to (currentUserSnap.getString("about")?.takeIf { it.isNotBlank() }
+                ?: UserProfile.DEFAULT_ABOUT),
+              "publicKey" to identityKey.publicKeyBase64,
+              "keyFingerprint" to identityKey.fingerprint,
+              "keyVersion" to E2eeCryptoEngine.CURRENT_KEY_VERSION,
+              "discoverableByName" to discoverable,
+              "updatedAt" to FieldValue.serverTimestamp(),
+            ),
+          )
+        }
+        batch.commit().await()
+        Result.success(Unit)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.UPDATE, path, auth)
+        Result.failure(e)
       }
-      batch.commit().await()
-      Result.success(Unit)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.UPDATE, path, auth)
-      Result.failure(e)
     }
   }
 

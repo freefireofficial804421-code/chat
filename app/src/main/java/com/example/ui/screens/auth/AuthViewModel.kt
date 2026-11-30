@@ -316,13 +316,15 @@ class AuthViewModel(
           onSuccess = { cooldownJob?.cancel() },
           onFailure = { err ->
             val msg = err.message ?: "Invalid or expired OTP code."
+            val expired = msg.contains("expired", ignoreCase = true)
+            if (expired) cooldownJob?.cancel()
             _uiState.update {
               it.copy(
                 phoneState =
                   PhoneVerificationState.CodeSent(
                     verificationId = verificationId,
                     phoneNumber = activePhone,
-                    resendSecondsRemaining = remainingSec,
+                    resendSecondsRemaining = if (expired) 0 else remainingSec,
                   ),
                 errorMessage = msg,
               )

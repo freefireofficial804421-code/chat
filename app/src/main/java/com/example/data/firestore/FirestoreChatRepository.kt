@@ -30,9 +30,13 @@ import java.io.ByteArrayOutputStream
 import java.util.Date
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import org.json.JSONObject
@@ -47,6 +51,16 @@ class FirestoreChatRepository(
   private fun requireUserId(): String =
     auth.currentUser?.uid
       ?: throw IllegalStateException("User must be signed in before accessing chats.")
+
+  private suspend fun findExistingChat(chatId: String, currentUid: String): DocumentSnapshot? {
+    return db
+      .collection(CHATS_COLLECTION)
+      .whereArrayContains("participants", currentUid)
+      .get()
+      .await()
+      .documents
+      .firstOrNull { it.id == chatId }
+  }
 
   override fun observeUserChats(currentUserId: String): Flow<List<ChatSummary>> {
     return db
@@ -68,19 +82,17 @@ class FirestoreChatRepository(
   }
 
   override fun observeChatSummary(chatId: String): Flow<ChatSummary?> {
+    val uid = auth.currentUser?.uid ?: return flowOf(null)
     val path = "$CHATS_COLLECTION/$chatId"
     return db
       .collection(CHATS_COLLECTION)
-      .document(chatId)
+      .whereArrayContains("participants", uid)
       .snapshots()
       .map { snapshot ->
-        if (!snapshot.exists()) null
-        else {
-          val summary =
-            snapshot.toObject(ChatSummary::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-          val uid = auth.currentUser?.uid
-          if (summary != null && !uid.isNullOrBlank()) decryptSummaryPreview(summary, uid) else summary
-        }
+        val doc = snapshot.documents.firstOrNull { it.id == chatId } ?: return@map null
+        val summary =
+          doc.toObject(ChatSummary::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        if (summary != null) decryptSummaryPreview(summary, uid) else null
       }
       .catch { error ->
         if (auth.currentUser != null) {
@@ -90,29 +102,46 @@ class FirestoreChatRepository(
       }
   }
 
+  @OptIn(ExperimentalCoroutinesApi::class)
   override fun observeMessages(
     chatId: String,
     currentUserId: String,
     limit: Int,
   ): Flow<List<ChatMessage>> {
+    val activeUid = auth.currentUser?.uid
+    if (currentUserId.isBlank() || activeUid == null || activeUid != currentUserId) {
+      return flowOf(emptyList())
+    }
     val path = "$CHATS_COLLECTION/$chatId/$MESSAGES_SUBCOLLECTION"
-    val snapshotsFlow =
-      db.collection(CHATS_COLLECTION)
-        .document(chatId)
-        .collection(MESSAGES_SUBCOLLECTION)
-        .orderBy("timestamp", Query.Direction.DESCENDING)
-        .limit(limit.coerceAtLeast(1).toLong())
-        .snapshots(MetadataChanges.INCLUDE)
-        .map { snapshot ->
-          snapshot.documents.mapNotNull { doc ->
-            doc
-              .toObject(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-              ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+    val messagesStream =
+      observeChatSummary(chatId)
+        .map { it != null }
+        .distinctUntilChanged()
+        .flatMapLatest { chatExists ->
+          if (!chatExists) {
+            flowOf(emptyList())
+          } else {
+            db.collection(CHATS_COLLECTION)
+              .document(chatId)
+              .collection(MESSAGES_SUBCOLLECTION)
+              .orderBy("timestamp", Query.Direction.DESCENDING)
+              .limit(limit.coerceAtLeast(1).toLong())
+              .snapshots(MetadataChanges.INCLUDE)
+              .map { snapshot ->
+                snapshot.documents.mapNotNull { doc ->
+                  doc
+                    .toObject(
+                      ChatMessage::class.java,
+                      DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    )
+                    ?.copy(hasPendingWrites = doc.metadata.hasPendingWrites())
+                }
+              }
           }
         }
 
     return combine(
-        snapshotsFlow,
+        messagesStream,
         deletedMessagesStore.observeDeletedIds(currentUserId, chatId),
       ) { rawMessages, deletedIds ->
         rawMessages
@@ -146,6 +175,9 @@ class FirestoreChatRepository(
     return try {
       val uid = requireUserId()
       check(uid == currentUserId) { "Authenticated user mismatch." }
+      if (findExistingChat(chatId, uid) == null) {
+        return Result.success(emptyList())
+      }
       val deletedIds = deletedMessagesStore.getDeletedIds(currentUserId, chatId)
       val snapshot =
         db.collection(CHATS_COLLECTION)
@@ -202,7 +234,7 @@ class FirestoreChatRepository(
 
       val senderKey = identityKeyStore.getOrCreateIdentityKey(sender.uid)
       val chatRef = db.collection(CHATS_COLLECTION).document(chatId)
-      val existingChat = chatRef.get().await()
+      val existingChat = findExistingChat(chatId, currentUid)
 
       val freshReceiverPublic =
         db.collection(PUBLIC_PROFILES_COLLECTION)
@@ -210,7 +242,7 @@ class FirestoreChatRepository(
           .get()
           .await()
           .toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-      if (!existingChat.exists() && freshReceiverPublic == null) {
+      if (existingChat == null && freshReceiverPublic == null) {
         val displayName = receiver.name.ifBlank { "This user" }
         return Result.failure(
           IllegalStateException(
@@ -252,7 +284,7 @@ class FirestoreChatRepository(
       val msgRef = chatRef.collection(MESSAGES_SUBCOLLECTION).document(messageId)
 
       val batch = db.batch()
-      if (!existingChat.exists()) {
+      if (existingChat == null) {
         val senderPublicRef = db.collection(PUBLIC_PROFILES_COLLECTION).document(sender.uid)
         var freshSenderPublic =
           senderPublicRef
@@ -397,7 +429,7 @@ class FirestoreChatRepository(
 
       val senderKey = identityKeyStore.getOrCreateIdentityKey(sender.uid)
       val chatRef = db.collection(CHATS_COLLECTION).document(chatId)
-      val existingChat = chatRef.get().await()
+      val existingChat = findExistingChat(chatId, currentUid)
 
       val freshReceiverPublic =
         db.collection(PUBLIC_PROFILES_COLLECTION)
@@ -405,7 +437,7 @@ class FirestoreChatRepository(
           .get()
           .await()
           .toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-      if (!existingChat.exists() && freshReceiverPublic == null) {
+      if (existingChat == null && freshReceiverPublic == null) {
         val displayName = receiver.name.ifBlank { "This user" }
         return Result.failure(
           IllegalStateException(
@@ -433,7 +465,7 @@ class FirestoreChatRepository(
           request.messageType == ChatMessage.TYPE_DOCUMENT
 
       var freshSenderPublic: PublicProfile? = null
-      if (!existingChat.exists()) {
+      if (existingChat == null) {
         freshSenderPublic = ensureSenderPublicProfile(sender, senderKey)
       }
 
@@ -534,7 +566,7 @@ class FirestoreChatRepository(
       val messageId = "msg_${UUID.randomUUID().toString().replace("-", "")}"
       val msgRef = chatRef.collection(MESSAGES_SUBCOLLECTION).document(messageId)
       val batch = db.batch()
-      if (!existingChat.exists()) {
+      if (existingChat == null) {
         val trustedSender = freshSenderPublic!!
         val trustedReceiver = freshReceiverPublic!!
         val chatCreatePayload =
@@ -834,67 +866,81 @@ class FirestoreChatRepository(
     }
   }
 
+  @OptIn(ExperimentalCoroutinesApi::class)
   override fun observeLiveLocation(
     chatId: String,
     targetUserId: String,
     currentUserId: String,
   ): Flow<LiveLocationState?> {
+    val activeUid = auth.currentUser?.uid
+    if (currentUserId.isBlank() || activeUid == null || activeUid != currentUserId) {
+      return flowOf(null)
+    }
     val path = "$CHATS_COLLECTION/$chatId/$LIVE_LOCATIONS_SUBCOLLECTION/$targetUserId"
-    return db
-      .collection(CHATS_COLLECTION)
-      .document(chatId)
-      .collection(LIVE_LOCATIONS_SUBCOLLECTION)
-      .document(targetUserId)
-      .snapshots()
-      .map { snap ->
-        if (!snap.exists()) return@map null
-        val isActive = snap.getBoolean("isActive") ?: false
-        val expiresAtMs = snap.getTimestamp("expiresAt")?.toDate()?.time ?: 0L
-        val updatedAtMs = snap.getTimestamp("updatedAt")?.toDate()?.time ?: System.currentTimeMillis()
-        val ciphertext = snap.getString("ciphertext").orEmpty()
-        var point: LiveLocationPoint? = null
-        if (ciphertext.isNotBlank()) {
-          val identityKey = identityKeyStore.getIdentityKey(currentUserId)
-          if (identityKey != null) {
-            @Suppress("UNCHECKED_CAST")
-            val wrapped = (snap.get("wrappedKeys") as? Map<String, String>) ?: emptyMap()
-            val envelope =
-              E2eeEnvelope(
-                version = (snap.getLong("e2eeVersion") ?: 1L).toInt(),
-                ciphertext = ciphertext,
-                iv = snap.getString("iv").orEmpty(),
-                ephemeralPublicKey = snap.getString("ephemeralPublicKey").orEmpty(),
-                wrappedKeys = wrapped,
-              )
-            E2eeCryptoEngine.decryptMessage(
-                chatId = chatId,
-                senderId = targetUserId,
-                recipientUid = currentUserId,
-                recipientPrivateKey = identityKey.privateKey,
-                envelope = envelope,
-              )
-              .onSuccess { json ->
-                runCatching {
-                  val obj = JSONObject(json)
-                  point =
-                    LiveLocationPoint(
-                      latitude = obj.getDouble("lat"),
-                      longitude = obj.getDouble("lng"),
-                      accuracyMeters = obj.optDouble("acc", 0.0).toFloat(),
-                      updatedAtMs = obj.optLong("ts", updatedAtMs),
-                      address = obj.optString("addr", ""),
+    return observeChatSummary(chatId)
+      .map { it != null }
+      .distinctUntilChanged()
+      .flatMapLatest { chatExists ->
+        if (!chatExists) {
+          flowOf(null)
+        } else {
+          db.collection(CHATS_COLLECTION)
+            .document(chatId)
+            .collection(LIVE_LOCATIONS_SUBCOLLECTION)
+            .document(targetUserId)
+            .snapshots()
+            .map { snap ->
+              if (!snap.exists()) return@map null
+              val isActive = snap.getBoolean("isActive") ?: false
+              val expiresAtMs = snap.getTimestamp("expiresAt")?.toDate()?.time ?: 0L
+              val updatedAtMs =
+                snap.getTimestamp("updatedAt")?.toDate()?.time ?: System.currentTimeMillis()
+              val ciphertext = snap.getString("ciphertext").orEmpty()
+              var point: LiveLocationPoint? = null
+              if (ciphertext.isNotBlank()) {
+                val identityKey = identityKeyStore.getIdentityKey(currentUserId)
+                if (identityKey != null) {
+                  @Suppress("UNCHECKED_CAST")
+                  val wrapped = (snap.get("wrappedKeys") as? Map<String, String>) ?: emptyMap()
+                  val envelope =
+                    E2eeEnvelope(
+                      version = (snap.getLong("e2eeVersion") ?: 1L).toInt(),
+                      ciphertext = ciphertext,
+                      iv = snap.getString("iv").orEmpty(),
+                      ephemeralPublicKey = snap.getString("ephemeralPublicKey").orEmpty(),
+                      wrappedKeys = wrapped,
                     )
+                  E2eeCryptoEngine.decryptMessage(
+                      chatId = chatId,
+                      senderId = targetUserId,
+                      recipientUid = currentUserId,
+                      recipientPrivateKey = identityKey.privateKey,
+                      envelope = envelope,
+                    )
+                    .onSuccess { json ->
+                      runCatching {
+                        val obj = JSONObject(json)
+                        point =
+                          LiveLocationPoint(
+                            latitude = obj.getDouble("lat"),
+                            longitude = obj.getDouble("lng"),
+                            accuracyMeters = obj.optDouble("acc", 0.0).toFloat(),
+                            updatedAtMs = obj.optLong("ts", updatedAtMs),
+                            address = obj.optString("addr", ""),
+                          )
+                      }
+                    }
                 }
               }
-          }
+              LiveLocationState(
+                uid = targetUserId,
+                isActive = isActive && System.currentTimeMillis() < expiresAtMs,
+                expiresAtMs = expiresAtMs,
+                updatedAtMs = updatedAtMs,
+                point = point,
+              )
+            }
         }
-        LiveLocationState(
-          uid = targetUserId,
-          isActive = isActive && System.currentTimeMillis() < expiresAtMs,
-          expiresAtMs = expiresAtMs,
-          updatedAtMs = updatedAtMs,
-          point = point,
-        )
       }
       .catch { error ->
         if (auth.currentUser != null) {
@@ -909,13 +955,10 @@ class FirestoreChatRepository(
     return try {
       val uid = requireUserId()
       check(uid == currentUserId) { "Authenticated user mismatch." }
-      val chatRef = db.collection(CHATS_COLLECTION).document(chatId)
-      val snap = chatRef.get().await()
-      if (snap.exists()) {
-        val unread = snap.getLong("unreadCounts.$currentUserId") ?: 0L
-        if (unread > 0L) {
-          chatRef.update("unreadCounts.$currentUserId", 0L).await()
-        }
+      val snap = findExistingChat(chatId, uid) ?: return Result.success(Unit)
+      val unread = snap.getLong("unreadCounts.$currentUserId") ?: 0L
+      if (unread > 0L) {
+        snap.reference.update("unreadCounts.$currentUserId", 0L).await()
       }
       Result.success(Unit)
     } catch (e: CancellationException) {
@@ -929,21 +972,18 @@ class FirestoreChatRepository(
   override suspend fun migrateLegacyChatPreviewIfNeeded(chatId: String): Result<Unit> {
     val path = "$CHATS_COLLECTION/$chatId"
     return try {
-      requireUserId()
-      val chatRef = db.collection(CHATS_COLLECTION).document(chatId)
-      val snap = chatRef.get().await()
-      if (snap.exists()) {
-        val legacyLastMessage = snap.getString("lastMessage").orEmpty()
-        val e2eeVersion = snap.getLong("lastMessageE2eeVersion") ?: 0L
-        val createdAt = snap.getTimestamp("createdAt")?.toDate()
-        if (
-          legacyLastMessage.isNotEmpty() &&
-            e2eeVersion >= 1L &&
-            createdAt != null &&
-            createdAt.before(LEGACY_CUTOFF_DATE)
-        ) {
-          chatRef.update("lastMessage", "").await()
-        }
+      val uid = requireUserId()
+      val snap = findExistingChat(chatId, uid) ?: return Result.success(Unit)
+      val legacyLastMessage = snap.getString("lastMessage").orEmpty()
+      val e2eeVersion = snap.getLong("lastMessageE2eeVersion") ?: 0L
+      val createdAt = snap.getTimestamp("createdAt")?.toDate()
+      if (
+        legacyLastMessage.isNotEmpty() &&
+          e2eeVersion >= 1L &&
+          createdAt != null &&
+          createdAt.before(LEGACY_CUTOFF_DATE)
+      ) {
+        snap.reference.update("lastMessage", "").await()
       }
       Result.success(Unit)
     } catch (e: CancellationException) {
@@ -1222,6 +1262,9 @@ class FirestoreChatRepository(
     return try {
       val uid = requireUserId()
       check(uid == currentUserId) { "Authenticated user mismatch." }
+      if (findExistingChat(chatId, uid) == null) {
+        return Result.success(Unit)
+      }
       db.collection(CHATS_COLLECTION)
         .document(chatId)
         .collection(TYPING_STATES_SUBCOLLECTION)
@@ -1242,17 +1285,31 @@ class FirestoreChatRepository(
     }
   }
 
+  @OptIn(ExperimentalCoroutinesApi::class)
   override fun observeTypingState(chatId: String, otherUserId: String): Flow<TypingState?> {
+    if (auth.currentUser == null) return flowOf(null)
     val path = "$CHATS_COLLECTION/$chatId/$TYPING_STATES_SUBCOLLECTION/$otherUserId"
-    return db
-      .collection(CHATS_COLLECTION)
-      .document(chatId)
-      .collection(TYPING_STATES_SUBCOLLECTION)
-      .document(otherUserId)
-      .snapshots()
-      .map { snapshot ->
-        if (!snapshot.exists()) null
-        else snapshot.toObject(TypingState::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    return observeChatSummary(chatId)
+      .map { it != null }
+      .distinctUntilChanged()
+      .flatMapLatest { chatExists ->
+        if (!chatExists) {
+          flowOf(null)
+        } else {
+          db.collection(CHATS_COLLECTION)
+            .document(chatId)
+            .collection(TYPING_STATES_SUBCOLLECTION)
+            .document(otherUserId)
+            .snapshots()
+            .map { snapshot ->
+              if (!snapshot.exists()) null
+              else
+                snapshot.toObject(
+                  TypingState::class.java,
+                  DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                )
+            }
+        }
       }
       .catch { error ->
         if (auth.currentUser != null) {

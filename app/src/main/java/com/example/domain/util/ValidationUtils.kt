@@ -45,16 +45,34 @@ object ValidationUtils {
     val safeDialCode = if (dialDigits.isNotEmpty()) "+$dialDigits" else CountryCodes.DEFAULT.dialCode
     return when {
       digitsAndPlus.startsWith("+") -> {
-        val rest = digitsAndPlus.drop(1).filter(Char::isDigit).trimStart('0')
-        if (rest.isEmpty()) "" else "+$rest"
+        val rawRest = digitsAndPlus.drop(1).filter(Char::isDigit).trimStart('0')
+        if (rawRest.isEmpty()) ""
+        else {
+          val normalizedRest =
+            if (dialDigits.isNotEmpty() && rawRest.startsWith("${dialDigits}0") && rawRest.length > dialDigits.length + 1) {
+              dialDigits + rawRest.drop(dialDigits.length).trimStart('0')
+            } else {
+              rawRest
+            }
+          if (normalizedRest.isEmpty()) "" else "+$normalizedRest"
+        }
       }
       digitsAndPlus.startsWith("00") -> {
-        val rest = digitsAndPlus.drop(2).filter(Char::isDigit).trimStart('0')
-        if (rest.isEmpty()) "" else "+$rest"
+        val rawRest = digitsAndPlus.drop(2).filter(Char::isDigit).trimStart('0')
+        if (rawRest.isEmpty()) "" else "+$rawRest"
       }
       else -> {
         val nationalDigits = digitsAndPlus.filter(Char::isDigit).trimStart('0')
-        if (nationalDigits.isEmpty()) "" else "$safeDialCode$nationalDigits"
+        if (nationalDigits.isEmpty()) ""
+        else if (
+          dialDigits == "91" &&
+            nationalDigits.startsWith("91") &&
+            nationalDigits.length == 12
+        ) {
+          "+$nationalDigits"
+        } else {
+          "$safeDialCode$nationalDigits"
+        }
       }
     }
   }

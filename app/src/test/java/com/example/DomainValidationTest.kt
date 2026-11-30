@@ -44,10 +44,13 @@ class DomainValidationTest {
 
   @Test
   fun normalizePhoneNumber_respectsSelectedCountryCodeAndDoesNotCoerceInternationalNumbers() {
-    // India default (+91) strips leading 0
+    // India default (+91) strips leading 0 and handles repeated 91 prefix
     assertEquals("+919876543210", ValidationUtils.normalizePhoneNumber("09876543210", "+91"))
     assertEquals("+919876543210", ValidationUtils.normalizePhoneNumber("9876543210", "+91"))
+    assertEquals("+919876543210", ValidationUtils.normalizePhoneNumber("919876543210", "+91"))
+    assertEquals("+919876543210", ValidationUtils.normalizePhoneNumber("+91 09876543210", "+91"))
     assertTrue(ValidationUtils.isValidPhoneNumber("09876543210", "+91"))
+    assertTrue(ValidationUtils.isValidPhoneNumber("919876543210", "+91"))
     assertFalse(ValidationUtils.isValidPhoneNumber("98765", "+91"))
 
     // Non-India dial codes remain preserved and never forced to +91
